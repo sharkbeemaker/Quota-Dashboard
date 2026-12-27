@@ -23,6 +23,8 @@ on:
   repository_dispatch:
     types:
       - antigravity-snapshot
+      - update-push-config
+      - manual-refresh
 
 permissions:
   contents: write
@@ -35,7 +37,7 @@ concurrency:
 
 jobs:
   collect-and-build:
-    name: Collect Quotas, Notify QQ & Build Site
+    name: Collect Quotas, Notify & Build Site
     runs-on: ubuntu-latest
 
     steps:
@@ -65,26 +67,34 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends fonts-wqy-zenhei
 
-      - name: Prepare Antigravity dispatch payload (if triggered)
-        id: agy_payload
+      - name: Prepare dispatch payloads (if triggered)
+        id: dispatch_payloads
         env:
+          EVENT_ACTION: ${{ github.event.action }}
           DISPATCH_SNAPSHOT: ${{ toJSON(github.event.client_payload.snapshot) }}
+          DISPATCH_PUSH_UPDATE: ${{ toJSON(github.event.client_payload) }}
           MANUAL_SNAPSHOT: ${{ github.event.inputs.antigravity_json }}
           SECRET_SNAPSHOT: ${{ secrets.ANTIGRAVITY_SNAPSHOT_JSON }}
         run: |
+          umask 077
           if [ -n "$MANUAL_SNAPSHOT" ]; then
-            echo "$MANUAL_SNAPSHOT" > /tmp/agy-snapshot.json
-          elif [ "$DISPATCH_SNAPSHOT" != "null" ] && [ -n "$DISPATCH_SNAPSHOT" ]; then
-            echo "$DISPATCH_SNAPSHOT" > /tmp/agy-snapshot.json
+            printf '%s' "$MANUAL_SNAPSHOT" > /tmp/agy-snapshot.json
+          elif [ "$EVENT_ACTION" = "antigravity-snapshot" ] && [ "$DISPATCH_SNAPSHOT" != "null" ] && [ -n "$DISPATCH_SNAPSHOT" ]; then
+            printf '%s' "$DISPATCH_SNAPSHOT" > /tmp/agy-snapshot.json
           elif [ -n "$SECRET_SNAPSHOT" ]; then
-            echo "$SECRET_SNAPSHOT" > /tmp/agy-snapshot.json
+            printf '%s' "$SECRET_SNAPSHOT" > /tmp/agy-snapshot.json
+          fi
+          if [ "$EVENT_ACTION" = "update-push-config" ] && [ "$DISPATCH_PUSH_UPDATE" != "null" ] && [ -n "$DISPATCH_PUSH_UPDATE" ]; then
+            printf '%s' "$DISPATCH_PUSH_UPDATE" > /tmp/push-config-update.json
           fi
 
-      - name: Collect quotas & evaluate QQ notifications
+      - name: Collect quotas & evaluate scheduled mobile push
         env:
-          # Notification mode: manual query defaults to digest (push QQ card); 15-min cron uses smart (daily 17:00 push only)
-          NOTIFY_MODE: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.notify_mode || 'digest') || 'smart' }}
+          NOTIFY_MODE: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.notify_mode || 'smart') || 'smart' }}
           ROTATED_SECRET_FILE: /tmp/codex-rotated-secret.json
+          PUSH_CONFIG_SECRET_FILE: /tmp/push-config-secret.json
+          PUSH_CONFIG_UPDATE_FILE: /tmp/push-config-update.json
+          MOBILE_PUSH_CONFIG: ${{ secrets.MOBILE_PUSH_CONFIG }}
 
           # OpenAI Codex
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
@@ -107,7 +117,10 @@ jobs:
           GEMINI_API_TIER: ${{ vars.GEMINI_API_TIER }}
           GEMINI_API_DAILY_LIMIT: ${{ vars.GEMINI_API_DAILY_LIMIT }}
 
-          # QQ Push Notifications (OneBot / NapCat & Qmsg 酱)
+          # Optional legacy / external push channels
+          PUSH_BARK_URL: ${{ secrets.PUSH_BARK_URL }}
+          PUSH_NTFY_TOPIC: ${{ secrets.PUSH_NTFY_TOPIC }}
+          PUSH_NTFY_SERVER: ${{ vars.PUSH_NTFY_SERVER }}
           QQ_ONEBOT_URL: ${{ secrets.QQ_ONEBOT_URL }}
           QQ_ONEBOT_TOKEN: ${{ secrets.QQ_ONEBOT_TOKEN }}
           QQ_ONEBOT_USER_ID: ${{ secrets.QQ_ONEBOT_USER_ID }}
@@ -119,7 +132,7 @@ jobs:
           QQ_QMSG_ALLOW_URL: ${{ vars.QQ_QMSG_ALLOW_URL }}
           NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
 
-          # Alert tuning & dashboard metadata (daily 17:00 Asia/Shanghai digest; quiet 15-min web refresh)
+          # Alert tuning & dashboard metadata
           NOTIFY_THRESHOLD_ALERTS: ${{ vars.NOTIFY_THRESHOLD_ALERTS || 'false' }}
           NOTIFY_LOW_THRESHOLD: ${{ vars.NOTIFY_LOW_THRESHOLD }}
           NOTIFY_CRITICAL_THRESHOLD: ${{ vars.NOTIFY_CRITICAL_THRESHOLD }}
@@ -135,25 +148,27 @@ jobs:
           if [ -f /tmp/agy-snapshot.json ]; then
             export ANTIGRAVITY_SNAPSHOT_JSON="$(cat /tmp/agy-snapshot.json)"
           fi
-          node scripts/collect.mjs --data-dir data --mode "$NOTIFY_MODE" --rotated-secret-file "$ROTATED_SECRET_FILE"
+          node scripts/collect.mjs --data-dir data --mode "$NOTIFY_MODE" --rotated-secret-file "$ROTATED_SECRET_FILE" --push-config-secret-file "$PUSH_CONFIG_SECRET_FILE"
 
-      - name: Persist rotated Codex OAuth secret (if GH_SECRETS_PAT is provided)
+      - name: Persist rotated secrets & mobile push config (if GH_SECRETS_PAT is provided)
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GH_SECRETS_PAT }}
         run: |
-          if [ -f /tmp/codex-rotated-secret.json ]; then
-            if [ -n "$GH_TOKEN" ]; then
-              SECRET_NAME="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("/tmp/codex-rotated-secret.json","utf8")).name)')"
-              node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync("/tmp/codex-rotated-secret.json","utf8")).value)' | \
-                gh secret set "$SECRET_NAME" --repo "${{ github.repository }}"
-              echo "Automatically rotated repository secret: $SECRET_NAME"
-            else
-              echo "::notice::Codex access token was refreshed during this run. Configure GH_SECRETS_PAT (Actions Secrets write) to persist rotated refresh tokens automatically."
+          for SECRET_FILE in /tmp/codex-rotated-secret.json /tmp/push-config-secret.json; do
+            if [ -f "$SECRET_FILE" ]; then
+              if [ -n "$GH_TOKEN" ]; then
+                SECRET_NAME="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).name)' "$SECRET_FILE")"
+                node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).value)' "$SECRET_FILE" | \
+                  gh secret set "$SECRET_NAME" --repo "${{ github.repository }}"
+                echo "Persisted repository secret: $SECRET_NAME"
+              else
+                echo "::notice::Secret update staged in $SECRET_FILE. Configure GH_SECRETS_PAT (Actions Secrets write) to persist automatically."
+              fi
+              rm -f "$SECRET_FILE"
             fi
-            rm -f /tmp/codex-rotated-secret.json
-          fi
-          rm -f /tmp/agy-snapshot.json
+          done
+          rm -f /tmp/agy-snapshot.json /tmp/push-config-update.json
 
       - name: Save updated snapshots to orphan quota-data branch
         run: |

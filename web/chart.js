@@ -9,13 +9,26 @@ const SERIES_META = [
   { id: "gemini-api", label: "Gemini API", colorVar: "--prov-gemini-api" },
 ];
 
+const CHART_TIMEZONE = "Asia/Shanghai";
+
 function formatShortTime(ts, range) {
   const d = new Date(ts);
   if (!Number.isFinite(d.getTime())) return "";
-  if (range === "7d") {
-    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:00`;
+  const parts = {};
+  for (const p of new Intl.DateTimeFormat("en-US", {
+    timeZone: CHART_TIMEZONE,
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(d)) {
+    if (p.type !== "literal") parts[p.type] = p.value;
   }
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  if (range === "7d") {
+    return `${parts.month}/${parts.day} ${parts.hour}:00`;
+  }
+  return `${parts.hour}:${parts.minute}`;
 }
 
 export class HistoryChart {
@@ -200,14 +213,15 @@ export class HistoryChart {
         .join("");
 
       const dtStr = new Intl.DateTimeFormat("zh-CN", {
+        timeZone: CHART_TIMEZONE,
         month: "2-digit",
         day: "2-digit",
         hour: "2-digit",
         minute: "2-digit",
-        hour12: false,
+        hourCycle: "h23",
       }).format(new Date(nearest.ms));
 
-      tooltip.innerHTML = `<div class="chart-tooltip-time">${dtStr}</div>${rows}`;
+      tooltip.innerHTML = `<div class="chart-tooltip-time">${dtStr} (UTC+8)</div>${rows}`;
       tooltip.hidden = false;
 
       const pctX = cx / width;

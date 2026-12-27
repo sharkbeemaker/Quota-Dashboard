@@ -374,6 +374,201 @@ test("QQ Auto-Reply Bot: matches '查'/'查询' keywords, enforces allowlist, an
   assert.ok(card.html.includes("80%"));
 });
 
+test("Web Push RFC 8291 & VAPID ES256: encrypts/decrypts roundtrip and verifies ES256 signature", async () => {
+  const crypto = await import("node:crypto");
+  const {
+    generateVapidKeys,
+    buildVapidAuthHeader,
+    encryptWebPushPayload,
+    decryptWebPushPayload,
+    toBase64Url,
+    fromBase64Url,
+  } = await import("../scripts/lib/web-push.mjs");
+
+  const vapid = generateVapidKeys();
+  assert.equal(fromBase64Url(vapid.publicKey).length, 65);
+  assert.equal(fromBase64Url(vapid.publicKey)[0], 0x04);
+
+  const authHeader = buildVapidAuthHeader({
+    endpoint: "https://updates.push.services.mozilla.com/wpush/v2/test-token",
+    vapidPublicKey: vapid.publicKey,
+    vapidPrivateKeyJwk: vapid.privateKeyJwk,
+    nowSec: 1766840000,
+  });
+  assert.ok(authHeader.startsWith("vapid t="));
+  const jwt = authHeader.slice("vapid t=".length, authHeader.indexOf(", k="));
+  const [h, p, s] = jwt.split(".");
+  const pubKeyObj = crypto.createPublicKey({
+    key: { kty: "EC", crv: "P-256", x: vapid.privateKeyJwk.x, y: vapid.privateKeyJwk.y },
+    format: "jwk",
+  });
+  const verified = crypto.verify("sha256", Buffer.from(`${h}.${p}`), { key: pubKeyObj, dsaEncoding: "ieee-p1363" }, fromBase64Url(s));
+  assert.equal(verified, true);
+
+  // Simulate subscriber (Android Firefox / Safari PWA)
+  const uaEcdh = crypto.createECDH("prime256v1");
+  uaEcdh.generateKeys();
+  const p256dh = toBase64Url(uaEcdh.getPublicKey());
+  const auth = toBase64Url(crypto.randomBytes(16));
+
+  const payload = JSON.stringify({
+    title: "Quota Pulse · 每日 17:00 额度播报",
+    body: "Codex: 5h 100% · Antigravity: Gemini 70%",
+    url: "https://sharkbeemaker.github.io/Quota-Dashboard/",
+  });
+  const encryptedBody = encryptWebPushPayload({ payload, p256dh, auth });
+  const decrypted = decryptWebPushPayload({ body: encryptedBody, uaEcdh, auth });
+  assert.equal(decrypted, payload);
+});
+
+test("Mobile Push Config: WebCrypto encrypted upload decrypts cleanly, preserves secrets, and never leaks secrets in public meta", async () => {
+  const { encryptEnvelopeWeb } = await import("../web/crypto-web.js");
+  const { createDefaultPushConfig, applyPushConfigUpdate, toPublicPushMeta } = await import(
+    "../scripts/lib/push-config.mjs"
+  );
+
+  const passphrase = "my-dashboard-passphrase";
+  const baseConfig = createDefaultPushConfig();
+
+  // Simulate browser encrypting private push settings before sending repository_dispatch
+  globalThis.window = { crypto: globalThis.crypto };
+  let encryptedSecrets;
+  try {
+    encryptedSecrets = await encryptEnvelopeWeb(
+      {
+        barkUrl: "https://api.day.app/superSecretBarkKey123",
+        ntfyTopic: "qp-secret998877",
+        addWebPushSubscription: {
+          endpoint: "https://updates.push.services.mozilla.com/wpush/v2/secret-endpoint",
+          keys: { p256dh: "BFakeKey", auth: "FakeAuth" },
+          label: "Android Firefox",
+        },
+      },
+      passphrase,
+    );
+  } finally {
+    delete globalThis.window;
+  }
+
+  const first = applyPushConfigUpdate(
+    baseConfig,
+    { enabled: true, digestHours: [9, 17], thresholdAlerts: false, encryptedSecrets, testPush: true },
+    { passphrase, now: new Date("2026-12-27T09:00:00Z") },
+  );
+  assert.equal(first.testPush, true);
+  assert.deepEqual(first.config.digestHours, [9, 17]);
+  assert.equal(first.config.barkUrl, "https://api.day.app/superSecretBarkKey123");
+  assert.equal(first.config.ntfyTopic, "qp-secret998877");
+  assert.equal(first.config.webPushSubscriptions.length, 1);
+
+  // Subsequent time-only update preserves existing Bark/ntfy/WebPush secrets!
+  const second = applyPushConfigUpdate(
+    first.config,
+    { enabled: true, digestHours: [21] },
+    { passphrase, now: new Date("2026-12-27T10:00:00Z") },
+  );
+  assert.deepEqual(second.config.digestHours, [21]);
+  assert.equal(second.config.barkUrl, "https://api.day.app/superSecretBarkKey123");
+  assert.equal(second.config.ntfyTopic, "qp-secret998877");
+
+  // Public projection for meta.json MUST NOT contain any secret material
+  const pubJson = JSON.stringify(toPublicPushMeta(second.config));
+  assert.ok(!pubJson.includes("superSecretBarkKey123"));
+  assert.ok(!pubJson.includes("qp-secret998877"));
+  assert.ok(!pubJson.includes("secret-endpoint"));
+  assert.ok(!pubJson.includes(second.config.vapidPrivateKeyJwk.d));
+  assert.ok(pubJson.includes(second.config.vapidPublicKey));
+});
+
+test("Mobile Daily Push Dispatch: sends to Web Push, Bark, and ntfy at scheduled hour and prunes 410 expired subscriptions", async () => {
+  const crypto = await import("node:crypto");
+  const { generateVapidKeys, toBase64Url } = await import("../scripts/lib/web-push.mjs");
+
+  const vapid = generateVapidKeys();
+  const uaEcdh = crypto.createECDH("prime256v1");
+  uaEcdh.generateKeys();
+
+  const pushConfig = {
+    version: 1,
+    vapidPublicKey: vapid.publicKey,
+    vapidPrivateKeyJwk: vapid.privateKeyJwk,
+    enabled: true,
+    digestHours: [17],
+    timeZone: "Asia/Shanghai",
+    thresholdAlerts: false,
+    webPushSubscriptions: [
+      {
+        id: "dev1",
+        label: "Android Firefox",
+        endpoint: "https://updates.push.services.mozilla.com/wpush/v2/active-device",
+        keys: { p256dh: toBase64Url(uaEcdh.getPublicKey()), auth: toBase64Url(crypto.randomBytes(16)) },
+      },
+      {
+        id: "dev2",
+        label: "Old Device",
+        endpoint: "https://updates.push.services.mozilla.com/wpush/v2/gone-device",
+        keys: { p256dh: toBase64Url(uaEcdh.getPublicKey()), auth: toBase64Url(crypto.randomBytes(16)) },
+      },
+    ],
+    barkUrl: "https://api.day.app/testBarkKey",
+    ntfyServer: "https://ntfy.sh",
+    ntfyTopic: "qp-test1234",
+    updatedAt: "2026-12-27T08:00:00Z",
+  };
+
+  const snapshot = {
+    generatedAt: "2026-12-27T09:00:00Z",
+    providers: [
+      {
+        id: "codex",
+        name: "OpenAI Codex",
+        status: "ok",
+        windows: [{ id: "c5h", label: "5 小时窗口", remainingPercent: 85, resetsAt: "2026-12-27T12:00:00Z" }],
+      },
+    ],
+  };
+
+  const calls = [];
+  const mockFetch = async (url, opts) => {
+    calls.push({ url, headers: opts.headers, body: opts.body });
+    if (url.includes("gone-device")) return new Response("gone", { status: 410 });
+    if (url.includes("active-device")) return new Response("", { status: 201 });
+    if (url.includes("api.day.app")) return new Response(JSON.stringify({ code: 200, message: "success" }), { status: 200 });
+    if (url.includes("ntfy.sh")) return new Response(JSON.stringify({ id: "ok" }), { status: 200 });
+    return new Response("not found", { status: 404 });
+  };
+
+  // Disabled pushConfig stays quiet at 17:00 CST (09:00 UTC)
+  const pausedRes = await dispatchNotifications({
+    snapshot,
+    pushConfig: { ...pushConfig, enabled: false },
+    env: { DASHBOARD_PUBLIC_URL: "https://sharkbeemaker.github.io/Quota-Dashboard/" },
+    now: new Date("2026-12-27T09:00:00Z"),
+    fetchImpl: mockFetch,
+  });
+  assert.equal(pausedRes.sent, false);
+  assert.equal(calls.length, 0);
+
+  // Enabled pushConfig fires at 17:00 CST (09:00 UTC) across Web Push + Bark + ntfy
+  const res = await dispatchNotifications({
+    snapshot,
+    pushConfig,
+    env: { DASHBOARD_PUBLIC_URL: "https://sharkbeemaker.github.io/Quota-Dashboard/" },
+    now: new Date("2026-12-27T09:00:00Z"),
+    fetchImpl: mockFetch,
+  });
+  assert.equal(res.sent, true);
+  assert.equal(res.deliveryResults.length, 4); // 2 web push + Bark + ntfy
+  assert.deepEqual(res.expiredWebPushEndpoints, ["https://updates.push.services.mozilla.com/wpush/v2/gone-device"]);
+  const ntfyCall = calls.find((c) => c.url === "https://ntfy.sh");
+  assert.ok(ntfyCall);
+  assert.equal(JSON.parse(ntfyCall.body).topic, "qp-test1234");
+  const barkCall = calls.find((c) => c.url.includes("api.day.app"));
+  assert.ok(barkCall);
+  assert.equal(JSON.parse(barkCall.body).url, "https://sharkbeemaker.github.io/Quota-Dashboard/");
+});
+
+
 
 
 

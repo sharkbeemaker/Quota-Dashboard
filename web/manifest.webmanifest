@@ -1,13 +1,13 @@
 {
-  "name": "Quota Pulse · Agent 额度监控台",
+  "name": "Quota Pulse · AI Agent 额度监控 App",
   "short_name": "Quota Pulse",
   "description": "实时查看 Codex、Antigravity、Gemini App 与 Gemini API 剩余额度及刷新倒计时",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "orientation": "portrait-primary",
+  "orientation": "any",
   "background_color": "#F6F5F0",
-  "theme_color": "#141619",
+  "theme_color": "#F6F5F0",
   "icons": [
     {
       "src": "./icons/icon.svg",

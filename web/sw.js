@@ -1,4 +1,4 @@
-const CACHE_NAME = "quota-pulse-shell-v1";
+const CACHE_NAME = "quota-pulse-shell-v4";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -8,6 +8,7 @@ const SHELL_ASSETS = [
   "./crypto-web.js",
   "./manifest.webmanifest",
   "./icons/icon.svg",
+  "./icons/icon-192.png",
 ];
 
 self.addEventListener("install", (event) => {
@@ -58,6 +59,62 @@ self.addEventListener("fetch", (event) => {
         })
         .catch(() => cached);
       return cached || networkFetch;
+    }),
+  );
+});
+
+// Receive native Web Push notifications (Android Firefox, Chrome/Edge, iPad/iPhone Home Screen PWA)
+self.addEventListener("push", (event) => {
+  let payload = {
+    title: "Quota Pulse · 每日额度播报",
+    body: "点击查看最新 AI Agent 剩余额度与刷新倒计时",
+    url: "./",
+    icon: "./icons/icon-192.png",
+    tag: "quota-pulse-daily",
+  };
+
+  if (event.data) {
+    try {
+      const parsed = event.data.json();
+      payload = { ...payload, ...parsed };
+    } catch {
+      const txt = event.data.text();
+      if (txt) payload.body = txt;
+    }
+  }
+
+  event.waitUntil(
+    self.registration.showNotification(payload.title, {
+      body: payload.body,
+      icon: payload.icon || "./icons/icon-192.png",
+      badge: "./icons/icon-192.png",
+      tag: payload.tag || "quota-pulse-daily",
+      renotify: true,
+      data: { url: payload.url || "./" },
+    }),
+  );
+});
+
+// Clicking a notification focuses an existing dashboard tab or opens it directly
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const targetUrl = event.notification?.data?.url || "./";
+
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if ("focus" in client) {
+          client.focus();
+          if ("navigate" in client && targetUrl && targetUrl !== "./") {
+            return client.navigate(targetUrl).catch(() => client);
+          }
+          return client;
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
     }),
   );
 });

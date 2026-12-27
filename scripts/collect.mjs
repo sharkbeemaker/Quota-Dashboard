@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * Main cloud quota collection & notification orchestrator.
+ * Main cloud quota collection & daily mobile push notification orchestrator.
  *
  * Usage:
- *   node scripts/collect.mjs [--data-dir data] [--mode smart|digest|test] [--demo] [--rotated-secret-file /tmp/rotated.json]
+ *   node scripts/collect.mjs [--data-dir data] [--mode smart|digest|test] [--demo]
+ *     [--rotated-secret-file /tmp/rotated.json] [--push-config-secret-file /tmp/push.json]
  */
 
 import fs from "node:fs";
@@ -17,6 +18,7 @@ import { collectGeminiWeb } from "./providers/gemini-web.mjs";
 import { collectGeminiApi } from "./providers/gemini-api.mjs";
 import { dispatchNotifications } from "./notify.mjs";
 import { renderQuotaCardPng } from "./render-card.mjs";
+import { applyPushConfigUpdate, loadPushConfig, toPublicPushMeta } from "./lib/push-config.mjs";
 
 const MAX_HISTORY_POINTS = 672; // 7 days @ 15-min intervals
 
@@ -26,6 +28,7 @@ function parseArgs(argv) {
     mode: process.env.NOTIFY_MODE || "smart",
     demo: false,
     rotatedSecretFile: process.env.ROTATED_SECRET_FILE || "",
+    pushConfigSecretFile: process.env.PUSH_CONFIG_SECRET_FILE || "",
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -33,6 +36,7 @@ function parseArgs(argv) {
     else if (a === "--mode" && argv[i + 1]) args.mode = argv[++i];
     else if (a === "--demo") args.demo = true;
     else if (a === "--rotated-secret-file" && argv[i + 1]) args.rotatedSecretFile = argv[++i];
+    else if (a === "--push-config-secret-file" && argv[i + 1]) args.pushConfigSecretFile = argv[++i];
   }
   return args;
 }
@@ -110,7 +114,16 @@ function appendHistoryPoint(previousHistory, providers, nowIso) {
   };
 }
 
-function writePublishedArtifacts({ dataDir, snapshot, history, notifyState, passphrase, cardPngBuf = null }) {
+function writePublishedArtifacts({
+  dataDir,
+  snapshot,
+  history,
+  notifyState,
+  passphrase,
+  cardPngBuf = null,
+  pushMeta = null,
+  encryptedPushConfigFallback = null,
+}) {
   fs.mkdirSync(dataDir, { recursive: true });
 
   const meta = {
@@ -120,10 +133,19 @@ function writePublishedArtifacts({ dataDir, snapshot, history, notifyState, pass
     hasCardImage: Boolean(cardPngBuf),
     generatedAt: snapshot.generatedAt,
     configuredCount: snapshot.summary?.configuredCount ?? 0,
+    ...(pushMeta ? { push: pushMeta } : {}),
   };
 
   fs.writeFileSync(path.join(dataDir, "meta.json"), JSON.stringify(meta, null, 2) + "\n", "utf8");
   fs.writeFileSync(path.join(dataDir, "notify-state.json"), JSON.stringify(notifyState, null, 2) + "\n", "utf8");
+
+  // Encrypted-at-rest fallback when GH_SECRETS_PAT is absent (never copied to _site/ by build-site.mjs)
+  const encPushPath = path.join(dataDir, "push-config.enc.json");
+  if (encryptedPushConfigFallback) {
+    fs.writeFileSync(encPushPath, JSON.stringify(encryptedPushConfigFallback) + "\n", "utf8");
+  } else if (fs.existsSync(encPushPath) && !passphrase) {
+    fs.unlinkSync(encPushPath);
+  }
 
   if (passphrase) {
     const encQuota = encryptJsonPayload(snapshot, passphrase);
@@ -134,7 +156,6 @@ function writePublishedArtifacts({ dataDir, snapshot, history, notifyState, pass
       const encCard = encryptJsonPayload({ mime: "image/png", base64: cardPngBuf.toString("base64") }, passphrase);
       fs.writeFileSync(path.join(dataDir, "status-card.enc.json"), JSON.stringify(encCard) + "\n", "utf8");
     }
-    // Ensure plaintext files are removed if switching from plaintext to encrypted mode
     for (const plain of ["quota.json", "history.json", "status-card.png"]) {
       const p = path.join(dataDir, plain);
       if (fs.existsSync(p)) fs.unlinkSync(p);
@@ -172,6 +193,35 @@ async function main() {
   const { previousSnapshot, previousHistory, notifyState } = loadPreviousData(dataDir, passphrase);
   const prevAgy = previousSnapshot?.providers?.find((p) => p.id === "antigravity") || null;
 
+  // Load private mobile push configuration (VAPID keypair + Web Push / Bark / ntfy)
+  let { config: pushConfig, changed: pushConfigChanged } = loadPushConfig({
+    env: process.env,
+    dataDir,
+    passphrase,
+  });
+
+  // Merge mobile settings update dispatched via `repository_dispatch: update-push-config`
+  let effectiveMode = args.mode;
+  const pushUpdateFile = (process.env.PUSH_CONFIG_UPDATE_FILE || "").trim();
+  let pushUpdateRaw = (process.env.PUSH_CONFIG_UPDATE_JSON || "").trim();
+  if (!pushUpdateRaw && pushUpdateFile && fs.existsSync(pushUpdateFile)) {
+    pushUpdateRaw = fs.readFileSync(pushUpdateFile, "utf8").trim();
+  }
+  if (pushUpdateRaw && pushUpdateRaw !== "null" && pushUpdateRaw !== "{}") {
+    try {
+      const parsedUpdate = JSON.parse(pushUpdateRaw);
+      const merged = applyPushConfigUpdate(pushConfig, parsedUpdate, { passphrase, now });
+      pushConfig = merged.config;
+      if (merged.changed) pushConfigChanged = true;
+      if (merged.testPush) effectiveMode = "test";
+      console.log(
+        `[collect] Applied mobile push config update (enabled=${pushConfig.enabled}, hours=${pushConfig.digestHours.join(",")}, testPush=${merged.testPush}).`,
+      );
+    } catch (err) {
+      console.error(`[collect] Failed to apply mobile push config update: ${err.message}`);
+    }
+  }
+
   console.log(`[collect] Starting quota collection at ${nowIso}...`);
 
   const [codexRes, agyRes, geminiWebRes, geminiApiRes] = await Promise.all([
@@ -183,12 +233,11 @@ async function main() {
 
   const providers = [codexRes.result, agyRes, geminiWebRes, geminiApiRes];
 
-  // If zero providers are configured AND no real previous snapshot exists, generate demo preview with setup hints
   const anyConfigured = providers.some((p) => p.status !== "unconfigured");
   let snapshot;
   let history;
 
-  if (!anyConfigured && !previousSnapshot && args.mode !== "test") {
+  if (!anyConfigured && !previousSnapshot && effectiveMode !== "test") {
     console.log("[collect] No provider secrets configured yet — keeping live demo preview mode.");
     snapshot = createDemoSnapshot(now);
     history = createDemoHistory(now);
@@ -205,16 +254,14 @@ async function main() {
     history = appendHistoryPoint(previousHistory, providers, nowIso);
   }
 
-  // Handle rotated OAuth secret (written strictly outside git repo if requested by workflow)
   if (codexRes.rotatedSecret && args.rotatedSecretFile) {
     fs.writeFileSync(args.rotatedSecretFile, JSON.stringify(codexRes.rotatedSecret), { mode: 0o600 });
     console.log(`[collect] Codex OAuth token refreshed; staged secret update for ${codexRes.rotatedSecret.name}.`);
   }
 
-  // Render Retina PNG telemetry card for NapCatQQ / OneBot image push & Pages preview
   let cardPngBuf = null;
   try {
-    cardPngBuf = await renderQuotaCardPng(snapshot, { timeZone, now });
+    cardPngBuf = await renderQuotaCardPng(snapshot, { timeZone: pushConfig.timeZone || timeZone, now });
     if (cardPngBuf) {
       console.log(`[collect] Rendered Retina PNG card (${cardPngBuf.length} bytes).`);
     }
@@ -222,18 +269,40 @@ async function main() {
     console.warn(`[collect] PNG card render skipped: ${err.message}`);
   }
 
-  // Evaluate and send QQ notifications
   const notifyResult = await dispatchNotifications({
     snapshot,
     previousSnapshot,
     state: notifyState,
     env: process.env,
+    pushConfig,
     now,
-    mode: args.mode,
+    mode: effectiveMode,
     cardPngBase64: cardPngBuf ? cardPngBuf.toString("base64") : null,
   });
 
+  if (notifyResult.expiredWebPushEndpoints?.length > 0) {
+    const expiredSet = new Set(notifyResult.expiredWebPushEndpoints);
+    pushConfig = {
+      ...pushConfig,
+      webPushSubscriptions: (pushConfig.webPushSubscriptions || []).filter((s) => !expiredSet.has(s.endpoint)),
+    };
+    pushConfigChanged = true;
+    console.log(`[collect] Pruned ${expiredSet.size} expired Web Push subscription(s).`);
+  }
+
+  if (pushConfigChanged && args.pushConfigSecretFile) {
+    fs.writeFileSync(
+      args.pushConfigSecretFile,
+      JSON.stringify({ name: "MOBILE_PUSH_CONFIG", value: JSON.stringify(pushConfig) }),
+      { mode: 0o600 },
+    );
+    console.log("[collect] Staged encrypted MOBILE_PUSH_CONFIG secret update.");
+  }
+
   snapshot.notifications = notifyResult.summary;
+  const pushMeta = toPublicPushMeta(pushConfig);
+  const encryptedPushFallback =
+    passphrase && !process.env.MOBILE_PUSH_CONFIG ? encryptJsonPayload(pushConfig, passphrase) : null;
 
   writePublishedArtifacts({
     dataDir,
@@ -242,6 +311,8 @@ async function main() {
     notifyState: notifyResult.nextState,
     passphrase,
     cardPngBuf,
+    pushMeta,
+    encryptedPushConfigFallback: encryptedPushFallback,
   });
 
   for (const p of providers) {
