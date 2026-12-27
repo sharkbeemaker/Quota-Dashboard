@@ -70,6 +70,49 @@ export function shouldDispatchSnapshot(snapshot, lastCache, { force = false, now
   return { dispatch: false, reason: "unchanged", hash };
 }
 
+export function getDefaultAgyCandidates({ platform = process.platform, env = process.env, homedir = os.homedir() } = {}) {
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA || path.join(homedir, "AppData", "Local");
+    const appData = env.APPDATA || path.join(homedir, "AppData", "Roaming");
+    return [
+      path.join(localAppData, "agy", "bin", "agy.exe"),
+      path.join(localAppData, "agy", "bin", "agy.cmd"),
+      path.join(homedir, ".local", "bin", "agy.exe"),
+      path.join(appData, "npm", "agy.cmd"),
+    ];
+  }
+  return [
+    path.join(homedir, ".local", "bin", "agy"),
+    "/opt/homebrew/bin/agy",
+    "/usr/local/bin/agy",
+  ];
+}
+
+export function resolveAgyBinary(explicitPath, { platform = process.platform, env = process.env, homedir = os.homedir(), existsSync = fs.existsSync } = {}) {
+  const trimmed = (explicitPath || "").trim();
+  if (trimmed) return trimmed;
+
+  for (const candidate of getDefaultAgyCandidates({ platform, env, homedir })) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  // Fallback to searching PATH directories directly so we can detect missing `agy` cleanly without GBK cmd.exe noise
+  const pathEnv = env.PATH || env.Path || "";
+  const sep = platform === "win32" ? ";" : ":";
+  const names = platform === "win32" ? ["agy.exe", "agy.cmd", "agy.bat"] : ["agy"];
+  for (const dir of pathEnv.split(sep)) {
+    const cleanDir = dir.trim().replace(/^"|"$/g, "");
+    if (!cleanDir) continue;
+    for (const name of names) {
+      const full = path.join(cleanDir, name);
+      if (existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
 export function buildAgyInvocation(agyBin, platform = process.platform, comSpec = process.env.ComSpec) {
   const bin = (agyBin || "agy").trim();
   if (platform === "win32") {
@@ -89,7 +132,7 @@ export function buildAgyInvocation(agyBin, platform = process.platform, comSpec 
 export function parseAgyStdout(stdout) {
   const cleaned = String(stdout || "").replace(/^\uFEFF/, "").trim();
   if (!cleaned) {
-    throw new Error("agy usage --json 返回空输出");
+    throw new Error("agy usage --json 返回空输出（请先运行 agy login 完成 Google 账号登录）");
   }
   try {
     return JSON.parse(cleaned);
@@ -105,7 +148,19 @@ export function parseAgyStdout(stdout) {
 }
 
 async function runAgyUsage(agyBin) {
-  const { file, args } = buildAgyInvocation(agyBin);
+  const resolved = resolveAgyBinary(agyBin);
+  if (!resolved) {
+    const err = new Error(
+      "本机未检测到 Antigravity CLI (agy)。请先运行官方安装命令：\n" +
+        (process.platform === "win32"
+          ? "  irm https://antigravity.google/cli/install.ps1 | iex\n  安装后重开 PowerShell 并执行 agy login 登录 Google 账号。"
+          : "  curl -fsSL https://antigravity.google/cli/install.sh | bash\n  安装后执行 agy login 登录 Google 账号。"),
+    );
+    err.code = "AGY_NOT_FOUND";
+    throw err;
+  }
+
+  const { file, args } = buildAgyInvocation(resolved);
   const { stdout } = await execFileAsync(file, args, {
     timeout: 45000,
     maxBuffer: 1024 * 1024,

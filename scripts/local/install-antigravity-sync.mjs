@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { CONFIG_DIR, CONFIG_FILE } from "./sync-antigravity.mjs";
+import { CONFIG_DIR, CONFIG_FILE, resolveAgyBinary } from "./sync-antigravity.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SYNC_SCRIPT_SRC = path.join(__dirname, "sync-antigravity.mjs");
@@ -32,6 +32,7 @@ function parseArgs(argv) {
     agyPath: "",
     uninstall: false,
     skipTest: false,
+    installAgy: false,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -41,8 +42,24 @@ function parseArgs(argv) {
     else if (a === "--agy" && argv[i + 1]) args.agyPath = argv[++i];
     else if (a === "--uninstall") args.uninstall = true;
     else if (a === "--skip-test") args.skipTest = true;
+    else if (a === "--install-agy") args.installAgy = true;
   }
   return args;
+}
+
+function runOfficialAgyInstaller() {
+  console.log("[install] 正在调用 Google 官方脚本安装 Antigravity CLI (agy)…");
+  if (process.platform === "win32") {
+    execFileSync(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "irm https://antigravity.google/cli/install.ps1 | iex"],
+      { stdio: "inherit" },
+    );
+  } else {
+    execFileSync("bash", ["-c", "curl -fsSL https://antigravity.google/cli/install.sh | bash"], {
+      stdio: "inherit",
+    });
+  }
 }
 
 function installWindows(nodeBin, scriptPath, intervalMin) {
@@ -187,12 +204,22 @@ function main() {
 
   const pat = (args.pat || process.env.GH_PAT || existingCfg.pat || "").trim();
   const repo = (args.repo !== "sharkbeemaker/Quota-Dashboard" ? args.repo : existingCfg.repo || args.repo).trim();
-  const agyPath = (args.agyPath || existingCfg.agyPath || "").trim();
+  let agyPath = (args.agyPath || existingCfg.agyPath || "").trim();
 
   if (!pat) {
-    console.error("用法：node scripts/local/install-antigravity-sync.mjs --pat <你的GitHub_PAT> [--repo sharkbeemaker/Quota-Dashboard]");
+    console.error("用法：node scripts/local/install-antigravity-sync.mjs --pat <你的GitHub_PAT> [--install-agy]");
     console.error("说明：PAT 需要具备本仓库 Contents: Read and write 权限。只需执行一次即可自动注册开机定时同步。");
     process.exit(1);
+  }
+
+  if (args.installAgy && !resolveAgyBinary(agyPath)) {
+    runOfficialAgyInstaller();
+  }
+
+  const detectedAgy = resolveAgyBinary(agyPath);
+  if (detectedAgy) {
+    agyPath = detectedAgy;
+    console.log(`[install] 已定位 Antigravity CLI：${agyPath}`);
   }
 
   // Copy standalone sync script & save config into ~/.quota-pulse/ so it keeps working even if you delete/move the repo folder
@@ -221,12 +248,19 @@ function main() {
     installLinuxCron(nodeBin, INSTALLED_SCRIPT, args.interval);
   }
 
+  if (!detectedAgy) {
+    console.warn("\n[install] ⚠️ 本机尚未安装 Antigravity CLI (agy)，定时任务已就绪但还无法采集额度。");
+    console.warn("[install] 请先执行以下命令一键安装 agy 并登录（若你已登录过 Antigravity 桌面端，装完 agy 会自动共享凭据）：");
+    console.warn("  node scripts/local/install-antigravity-sync.mjs --install-agy");
+    return;
+  }
+
   if (!args.skipTest) {
     console.log("[install] 正在立即执行首次同步测试…");
     try {
       execFileSync(nodeBin, [INSTALLED_SCRIPT, "--force"], { stdio: "inherit" });
     } catch {
-      console.warn("[install] 首次测试未能立即成功（请确认本机已安装 agy 并完成 agy login，之后定时任务会自动重试）。");
+      console.warn("[install] 首次同步未成功：如果提示未登录，请运行一次 `agy login` 完成 Google 账号登录，然后再跑一次本脚本即可。");
     }
   }
 }

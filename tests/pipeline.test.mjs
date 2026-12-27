@@ -224,6 +224,17 @@ test("Local Antigravity sync: Windows invocation uses cmd.exe /d /c to avoid spa
 
   const parsed = parseAgyStdout("\uFEFFWarning: check update\n{\"status\":\"SUCCESS\",\"groups\":[]}\n");
   assert.equal(parsed.status, "SUCCESS");
+
+  const { resolveAgyBinary } = await import("../scripts/local/sync-antigravity.mjs");
+  const expectedPath = "C:\\Users\\demo\\AppData\\Local/agy/bin/agy.exe".replace(/\//g, process.platform === "win32" ? "\\" : "/");
+  const found = resolveAgyBinary("", {
+    platform: "win32",
+    env: { LOCALAPPDATA: "C:\\Users\\demo\\AppData\\Local", PATH: "" },
+    homedir: "C:\\Users\\demo",
+    existsSync: (p) => p === expectedPath,
+  });
+  assert.equal(found, expectedPath);
 });
+
 
 
