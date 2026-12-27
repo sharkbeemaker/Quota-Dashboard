@@ -39,7 +39,15 @@ fs.mkdirSync(outDataDir, { recursive: true });
 
 const hasRealData = fs.existsSync(path.join(dataDir, "meta.json"));
 if (hasRealData) {
-  const allowedFiles = ["meta.json", "quota.json", "history.json", "quota.enc.json", "history.enc.json"];
+  const allowedFiles = [
+    "meta.json",
+    "quota.json",
+    "history.json",
+    "status-card.png",
+    "quota.enc.json",
+    "history.enc.json",
+    "status-card.enc.json",
+  ];
   for (const name of allowedFiles) {
     const srcFile = path.join(dataDir, name);
     if (fs.existsSync(srcFile)) {

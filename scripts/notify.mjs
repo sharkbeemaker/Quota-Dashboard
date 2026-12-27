@@ -383,23 +383,36 @@ export function formatQqNotificationMessage({
   return forQmsg && !allowUrlForQmsg ? sanitizeForQmsg(rawText) : rawText;
 }
 
-async function sendOneBot({ url, token, userId, groupId, message, fetchImpl = fetch }) {
+export function buildOneBotMessagePayload({ textMessage, imageBase64 = null, dashboardUrl = "" }) {
+  if (imageBase64) {
+    const segments = [{ type: "image", data: { file: `base64://${imageBase64}` } }];
+    if (dashboardUrl) {
+      segments.push({ type: "text", data: { text: `\n🌐 网页查看：${dashboardUrl}` } });
+    }
+    return segments;
+  }
+  return textMessage;
+}
+
+async function sendOneBot({ url, token, userId, groupId, message, imageBase64 = null, dashboardUrl = "", fetchImpl = fetch }) {
   const baseUrl = url.replace(/\/+$/, "");
   const headers = { "Content-Type": "application/json" };
   if (token) headers.Authorization = `Bearer ${token}`;
+
+  const msgBody = buildOneBotMessagePayload({ textMessage: message, imageBase64, dashboardUrl });
 
   const targets = [];
   if (userId) {
     targets.push({
       endpoint: `${baseUrl}/send_private_msg`,
-      payload: { user_id: Number(userId), message },
+      payload: { user_id: Number(userId), message: msgBody },
       label: "OneBot 私聊",
     });
   }
   if (groupId) {
     targets.push({
       endpoint: `${baseUrl}/send_group_msg`,
-      payload: { group_id: Number(groupId), message },
+      payload: { group_id: Number(groupId), message: msgBody },
       label: "OneBot 群聊",
     });
   }
@@ -410,7 +423,7 @@ async function sendOneBot({ url, token, userId, groupId, message, fetchImpl = fe
       method: "POST",
       headers,
       body: JSON.stringify(t.payload),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(20000),
     });
     const text = await res.text().catch(() => "");
     let ok = res.ok;
@@ -478,6 +491,7 @@ export async function dispatchNotifications({
   env = process.env,
   now = new Date(),
   mode = "smart",
+  cardPngBase64 = null,
   fetchImpl = fetch,
 }) {
   const configuredChannels = getConfiguredChannels(env);
@@ -535,6 +549,8 @@ export async function dispatchNotifications({
         userId: env.QQ_ONEBOT_USER_ID || "",
         groupId: env.QQ_ONEBOT_GROUP_ID || "",
         message: fullMsg,
+        imageBase64: cardPngBase64,
+        dashboardUrl,
         fetchImpl,
       });
       deliveryResults.push(...r);

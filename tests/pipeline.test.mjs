@@ -319,12 +319,16 @@ test("QQ Auto-Reply Bot: matches '查'/'查询' keywords, enforces allowlist, an
   };
 
   let sentReply = null;
+  const fakePngBytes = Buffer.from("89504e470d0a1a0a", "hex");
   const mockFetch = async (url, opts) => {
     if (url.includes("/data/meta.json")) {
-      return new Response(JSON.stringify({ encrypted: false }), { status: 200 });
+      return new Response(JSON.stringify({ encrypted: false, hasCardImage: true }), { status: 200 });
     }
     if (url.includes("/data/quota.json")) {
       return new Response(JSON.stringify(mockSnapshot), { status: 200 });
+    }
+    if (url.includes("/data/status-card.png")) {
+      return new Response(fakePngBytes, { status: 200, headers: { "Content-Type": "image/png" } });
     }
     if (url.includes("/send_private_msg")) {
       sentReply = JSON.parse(opts.body);
@@ -336,21 +340,40 @@ test("QQ Auto-Reply Bot: matches '查'/'查询' keywords, enforces allowlist, an
   const out = await handleOneBotEvent(
     { post_type: "message", message_type: "private", user_id: 10001, raw_message: "查询" },
     {
-      env: {
-        QQ_BOT_ALLOW_USERS: "10001",
-        QQ_ONEBOT_URL: "http://127.0.0.1:3000",
-        DASHBOARD_PUBLIC_URL: "https://sharkbeemaker.github.io/Quota-Dashboard/",
+      config: {
+        allowUsers: ["10001"],
+        allowGroups: [],
+        keywords: [],
+        onebotUrl: "http://127.0.0.1:3000",
+        onebotToken: "",
+        dashboardUrl: "https://sharkbeemaker.github.io/Quota-Dashboard/",
+        passphrase: "",
+        timeZone: "Asia/Shanghai",
+        preferImage: true,
       },
       fetchImpl: mockFetch,
       now: new Date("2026-12-27T14:00:00Z"),
+      renderLocal: false,
     },
   );
 
   assert.equal(out.handled, true);
   assert.equal(sentReply.user_id, 10001);
-  assert.ok(sentReply.message.includes("████████░░ 80%"));
-  assert.ok(sentReply.message.includes("🌐 网页查看：https://sharkbeemaker.github.io/Quota-Dashboard/"));
+  assert.ok(Array.isArray(sentReply.message));
+  assert.equal(sentReply.message[0].type, "image");
+  assert.equal(sentReply.message[0].data.file, `base64://${fakePngBytes.toString("base64")}`);
+  assert.equal(sentReply.message[1].type, "text");
+  assert.ok(sentReply.message[1].data.text.includes("https://sharkbeemaker.github.io/Quota-Dashboard/"));
+
+  // Verify Retina HTML card template renders cleanly
+  const { buildQuotaCardHtml } = await import("../scripts/render-card.mjs");
+  const card = buildQuotaCardHtml(mockSnapshot, { now: new Date("2026-12-27T14:00:00Z") });
+  assert.equal(card.width, 560);
+  assert.ok(card.height >= 260);
+  assert.ok(card.html.includes("OpenAI Codex"));
+  assert.ok(card.html.includes("80%"));
 });
+
 
 
 

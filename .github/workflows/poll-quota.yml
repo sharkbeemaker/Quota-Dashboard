@@ -60,6 +60,11 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Install CJK font for Retina PNG card rendering
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends fonts-wqy-zenhei
+
       - name: Prepare Antigravity dispatch payload (if triggered)
         id: agy_payload
         env:

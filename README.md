@@ -86,24 +86,22 @@ Google Antigravity 个人账号登录依赖本机钥匙串，官方仅开放 `ag
    - `QQ_QMSG_QQ`：（可选）指定接收消息的 QQ 号
 3. （可选 Variable）`QQ_QMSG_MODE`：`send`（私聊，默认）或 `group`（群推送）。
 
-#### 方案 B：OneBot v11 / NapCat / Lagrange（支持发完整链接 + 关键词「查/查询」自动回复）
+#### 方案 B：NapCatQQ / OneBot v11（高清 PNG 视觉卡片图 + 发「查/查询」秒回 + 完整链接，推荐）
 
-| Secret 名称 | 说明 |
-| --- | --- |
-| `QQ_ONEBOT_URL` | 正向 HTTP 接口地址（如 `https://your-bot.example.com:3000`） |
-| `QQ_ONEBOT_TOKEN` | （可选）OneBot HTTP Access Token（Bearer 鉴权） |
-| `QQ_ONEBOT_USER_ID` | 接收私聊推送的 QQ 号 |
-| `QQ_ONEBOT_GROUP_ID` | （可选）接收群聊推送的 QQ 群号 |
-
-**开启手机 QQ 发送「查」「查询」「额度」自动回复**：
-在部署了 NapCat / OneBot 的电脑或服务器上启动仓库内置的零依赖监听服务（[scripts/qq-bot/server.mjs](scripts/qq-bot/server.mjs)）：
-```bash
-QQ_BOT_ALLOW_USERS=你的QQ号 \
-QQ_ONEBOT_URL=http://127.0.0.1:3000 \
-DASHBOARD_PUBLIC_URL=https://sharkbeemaker.github.io/Quota-Dashboard/ \
-npm run bot
-```
-然后在 NapCat 控制台新建一个 **HTTP 客户端（上报）**，把上报地址填为 `http://127.0.0.1:8787/onebot` 即可。手机 QQ 给机器人发「查」「查询」「额度」会秒回进度条卡片 + 网页链接；发「刷新」（配置 `QQ_BOT_GH_PAT` 后）可立刻触发云端重新采集。
+- **在自己电脑 / 无公网 IP 环境下运行（最简单）**：
+  1. 启动 NapCatQQ 并登录机器人 QQ 号，在 NapCat WebUI → **网络配置** 中新建两项：
+     - **HTTP 服务器**：端口 `3000`
+     - **HTTP 客户端**（事件上报）：上报地址填 `http://127.0.0.1:8787/onebot`
+  2. 在项目目录执行一次性配置并发送测试卡片图（会自动复用 `~/.quota-pulse/config.json` 里的 GitHub PAT）：
+     ```bash
+     node scripts/qq-bot/setup-bot.mjs --qq 你的QQ号 --test
+     ```
+  3. 启动监听与每天 17:00 自动推图服务：
+     ```bash
+     npm run bot
+     ```
+  4. 之后在手机 QQ 给机器人发 **`查`** / **`查询`** / **`额度`** 就会秒回 2× Retina 高清 PNG 卡片图 + 可点击网页链接；发 **`刷新`** 会自动触发云端重新采集并在约 35 秒后发回最新图片卡片！
+- **如果 NapCat 部署在带公网地址的云服务器上**：也可在 GitHub Secrets 中填入 `QQ_ONEBOT_URL`、`QQ_ONEBOT_USER_ID`（可选 `QQ_ONEBOT_TOKEN`），由 GitHub Actions 直接推送高清 PNG 卡片图。
 
 #### 推送规则自定义（Settings → Variables）
 

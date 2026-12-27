@@ -16,6 +16,7 @@ import { collectAntigravity } from "./providers/antigravity.mjs";
 import { collectGeminiWeb } from "./providers/gemini-web.mjs";
 import { collectGeminiApi } from "./providers/gemini-api.mjs";
 import { dispatchNotifications } from "./notify.mjs";
+import { renderQuotaCardPng } from "./render-card.mjs";
 
 const MAX_HISTORY_POINTS = 672; // 7 days @ 15-min intervals
 
@@ -109,13 +110,14 @@ function appendHistoryPoint(previousHistory, providers, nowIso) {
   };
 }
 
-function writePublishedArtifacts({ dataDir, snapshot, history, notifyState, passphrase }) {
+function writePublishedArtifacts({ dataDir, snapshot, history, notifyState, passphrase, cardPngBuf = null }) {
   fs.mkdirSync(dataDir, { recursive: true });
 
   const meta = {
     schemaVersion: SCHEMA_VERSION,
     encrypted: Boolean(passphrase),
     demo: Boolean(snapshot.demo),
+    hasCardImage: Boolean(cardPngBuf),
     generatedAt: snapshot.generatedAt,
     configuredCount: snapshot.summary?.configuredCount ?? 0,
   };
@@ -128,15 +130,22 @@ function writePublishedArtifacts({ dataDir, snapshot, history, notifyState, pass
     const encHistory = encryptJsonPayload(history, passphrase);
     fs.writeFileSync(path.join(dataDir, "quota.enc.json"), JSON.stringify(encQuota) + "\n", "utf8");
     fs.writeFileSync(path.join(dataDir, "history.enc.json"), JSON.stringify(encHistory) + "\n", "utf8");
+    if (cardPngBuf) {
+      const encCard = encryptJsonPayload({ mime: "image/png", base64: cardPngBuf.toString("base64") }, passphrase);
+      fs.writeFileSync(path.join(dataDir, "status-card.enc.json"), JSON.stringify(encCard) + "\n", "utf8");
+    }
     // Ensure plaintext files are removed if switching from plaintext to encrypted mode
-    for (const plain of ["quota.json", "history.json"]) {
+    for (const plain of ["quota.json", "history.json", "status-card.png"]) {
       const p = path.join(dataDir, plain);
       if (fs.existsSync(p)) fs.unlinkSync(p);
     }
   } else {
     fs.writeFileSync(path.join(dataDir, "quota.json"), JSON.stringify(snapshot, null, 2) + "\n", "utf8");
     fs.writeFileSync(path.join(dataDir, "history.json"), JSON.stringify(history, null, 2) + "\n", "utf8");
-    for (const enc of ["quota.enc.json", "history.enc.json"]) {
+    if (cardPngBuf) {
+      fs.writeFileSync(path.join(dataDir, "status-card.png"), cardPngBuf);
+    }
+    for (const enc of ["quota.enc.json", "history.enc.json", "status-card.enc.json"]) {
       const p = path.join(dataDir, enc);
       if (fs.existsSync(p)) fs.unlinkSync(p);
     }
@@ -147,14 +156,16 @@ async function main() {
   const args = parseArgs(process.argv);
   const dataDir = path.resolve(args.dataDir);
   const passphrase = (process.env.DASHBOARD_PASSPHRASE || "").trim();
+  const timeZone = (process.env.NOTIFY_TIMEZONE || "Asia/Shanghai").trim();
   const now = new Date();
   const nowIso = now.toISOString();
 
   if (args.demo) {
     const snapshot = createDemoSnapshot(now);
     const history = createDemoHistory(now);
-    writePublishedArtifacts({ dataDir, snapshot, history, notifyState: {}, passphrase });
-    console.log(`[collect] Demo dataset generated in ${dataDir} (encrypted=${Boolean(passphrase)})`);
+    const cardPngBuf = await renderQuotaCardPng(snapshot, { timeZone, now }).catch(() => null);
+    writePublishedArtifacts({ dataDir, snapshot, history, notifyState: {}, passphrase, cardPngBuf });
+    console.log(`[collect] Demo dataset generated in ${dataDir} (encrypted=${Boolean(passphrase)}, cardPng=${Boolean(cardPngBuf)})`);
     return;
   }
 
@@ -200,6 +211,17 @@ async function main() {
     console.log(`[collect] Codex OAuth token refreshed; staged secret update for ${codexRes.rotatedSecret.name}.`);
   }
 
+  // Render Retina PNG telemetry card for NapCatQQ / OneBot image push & Pages preview
+  let cardPngBuf = null;
+  try {
+    cardPngBuf = await renderQuotaCardPng(snapshot, { timeZone, now });
+    if (cardPngBuf) {
+      console.log(`[collect] Rendered Retina PNG card (${cardPngBuf.length} bytes).`);
+    }
+  } catch (err) {
+    console.warn(`[collect] PNG card render skipped: ${err.message}`);
+  }
+
   // Evaluate and send QQ notifications
   const notifyResult = await dispatchNotifications({
     snapshot,
@@ -208,6 +230,7 @@ async function main() {
     env: process.env,
     now,
     mode: args.mode,
+    cardPngBase64: cardPngBuf ? cardPngBuf.toString("base64") : null,
   });
 
   snapshot.notifications = notifyResult.summary;
@@ -218,6 +241,7 @@ async function main() {
     history,
     notifyState: notifyResult.nextState,
     passphrase,
+    cardPngBuf,
   });
 
   for (const p of providers) {
