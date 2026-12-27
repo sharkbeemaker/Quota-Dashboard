@@ -1,0 +1,66 @@
+name: Deploy Dashboard to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "quota-dashboard-pages"
+  cancel-in-progress: false
+
+jobs:
+  test-and-deploy:
+    name: Test, Build & Deploy Pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Pull existing quota-data snapshot (if available)
+        run: |
+          if git ls-remote --exit-code --heads origin quota-data >/dev/null 2>&1; then
+            mkdir -p data
+            git fetch origin quota-data:refs/remotes/origin/quota-data --depth=1
+            git archive origin/quota-data | tar -x -C data
+            echo "Loaded latest quota-data snapshot."
+          else
+            echo "No quota-data branch yet; build:site will bundle live demo preview."
+          fi
+
+      - name: Build static site
+        env:
+          DASHBOARD_PASSPHRASE: ${{ secrets.DASHBOARD_PASSPHRASE }}
+        run: node scripts/build-site.mjs
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

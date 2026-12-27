@@ -1,0 +1,129 @@
+# Quota Pulse · 个人 AI Agent 额度与刷新倒计时监控台
+
+基于 **GitHub Pages + GitHub Actions** 构建的零服务器、纯静态个人 AI Agent 额度监控与 **QQ 推送提醒**系统，支持安装到手机主屏幕（PWA），实时追踪各 Agent 的**剩余额度**与**距离刷新的精确倒计时**。
+
+## 核心特性
+
+- **四大 Agent 统一监控**：
+  - **OpenAI Codex**：自动查询 `5 小时窗口`、`7 天周额度`、扩展模型额度（如 Spark）及 Credits / Reset Credits，支持 OAuth Token 自动刷新与自动回写轮换后的 Refresh Token。
+  - **Google Antigravity**：遵循官方 `agy usage --json` 标准接口解析 Gemini / Claude / GPT 多组 `5 小时` 与 `7 天周额度` 及刷新时间，支持 `repository_dispatch` 一行推送或自托管 Runner 直采。
+  - **Gemini App 网页端**（`gemini.google.com/usage`）：查询 `5 小时窗口` (`GXU_FIVE_HOURLY`) 与 `7 天周额度` (`GXU_WEEKLY`) 及订阅等级。
+  - **Gemini API / AI Studio**：支持零 Token 消耗的 API Key 连通性检测 + 精确到秒的 **太平洋时间午夜 (00:00 PT) RPD 刷新倒计时**；可选接入只读 GCP 服务账号（Cloud Monitoring + Service Usage）获取精确每日已用次数与剩余百分比。
+- **实时精准倒计时 & 消耗节奏线**：页面每秒本地精确跳动倒计时，并在进度条上标出当前时间窗线性消耗参考线，一眼看出消耗偏快还是余量充裕。
+- **QQ 手机端智能推送**：内置 **OneBot v11 / NapCat / Lagrange**（私聊/群聊）与 **Qmsg 酱**（自动过滤 URL 防封）双通道，带周期防刷屏去重，支持低额度预警、即将刷新提醒、额度恢复通知、定时播报及网页端一键测试。
+- **隐私端到端加密**：即使 GitHub Pages 页面公网可访问，也可配置 `DASHBOARD_PASSPHRASE` 启用 **AES-256-GCM** 加密，网页端需输入口令在浏览器本地解密；所有 JSON 输出均自动脱敏，绝不含邮箱、Token 或账号 ID。
+- **干净的分支隔离**：高频定时快照保存在独立的 `quota-data` 孤儿分支中，`main` 分支保持整洁。
+
+---
+
+## 快速上线步骤
+
+### 1. 开启 GitHub Pages
+
+1. 打开仓库的 **Settings → Pages**。
+2. 在 **Build and deployment → Source** 中选择 **GitHub Actions**。
+3. 推送 `main` 后，工作流会自动部署网站到 `https://sharkbeemaker.github.io/Quota-Dashboard/`（私有仓库开启 Pages 需 GitHub Pro/Team/Enterprise 账号）。
+
+> 首次部署未填任何 Secret 时，网站会自动展示带实时倒计时的**示例预览模式**，填好 Secret 后自动切换为真实云端数据。
+
+---
+
+### 2. 配置 GitHub Actions Secrets（按需填入）
+
+打开仓库的 **Settings → Secrets and variables → Actions → Secrets**，按你需要的监控源添加：
+
+#### ① OpenAI Codex
+
+| Secret 名称 | 必填 | 说明 |
+| --- | --- | --- |
+| `CODEX_AUTH_JSON` | 推荐 | 直接复制本机 `~/.codex/auth.json` 的完整内容（支持原始 JSON 或 Base64） |
+| `GH_SECRETS_PAT` | 可选推荐 | 具备本仓库 `Secrets: Read and write` 权限的 Fine-Grained PAT。OpenAI 刷新访问令牌时会轮换 `refresh_token`，配置此项后工作流会自动回写最新的 `CODEX_AUTH_JSON`，实现长期免维护 |
+| `CODEX_ACCESS_TOKEN` | 备选 | 若不使用 `CODEX_AUTH_JSON`，可单独填 Access Token（可搭配 `CODEX_REFRESH_TOKEN` / `CODEX_ACCOUNT_ID`） |
+
+#### ② Gemini App 网页端 (`gemini.google.com/usage`)
+
+| Secret 名称 | 必填 | 说明 |
+| --- | --- | --- |
+| `GEMINI_WEB_COOKIE` | 推荐 | 浏览器登录 `https://gemini.google.com/usage` → 打开 DevTools → Network → 找到 `executeQuery` 或主文档请求 → 复制 Request Headers 中的完整 `Cookie` 值 |
+| `GEMINI_WEB_ACCOUNT_INDEX` *(Variable)* | 可选 | 浏览器多 Google 账号时指定 `/u/N` 槽位数字（`0`–`9`），默认自动探测 |
+
+#### ③ Gemini API / AI Studio
+
+| Secret 名称 | 必填 | 说明 |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | 推荐 | Google AI Studio API Key（零 Token 消耗检测连通性 + 精确太平洋午夜 RPD 重置倒计时） |
+| `GEMINI_API_GCP_SA_JSON` | 可选高精度 | 若想看到精确的「今日已用次数 / 每日上限 / 剩余百分比」，在对应 GCP 项目创建一个只读服务账号（授予 `Monitoring Viewer` 与 `Service Usage Consumer` 角色），将 JSON 密钥填入此 Secret |
+| `GEMINI_API_PROJECT_ID` *(Variable)* | 可选 | GCP 项目 ID（若服务账号 JSON 内已含 `project_id` 可留空） |
+| `GEMINI_API_TIER` *(Variable)* | 可选 | `free`（默认） / `tier1` / `tier2` / `tier3` |
+| `GEMINI_API_DAILY_LIMIT` *(Variable)* | 可选 | 手动指定参考每日请求上限（如 `250` 或 `1000`） |
+
+#### ④ Google Antigravity
+
+Google Antigravity 个人账号登录依赖本机钥匙串，官方仅开放 `agy usage --json` 脚本接口。提供两种接入方式：
+
+1. **一行命令 / 定时任务同步到云端（推荐）**：在安装了 `agy`（v1.5.22+）的电脑上执行（需 `GH_PAT` 具本仓库 `Contents: Write` 权限）：
+   ```bash
+   agy usage --json | jq -c '{event_type:"antigravity-snapshot",client_payload:{snapshot:.}}' | \
+     curl -fsSL -X POST \
+       -H "Accept: application/vnd.github+json" \
+       -H "Authorization: Bearer $GH_PAT" \
+       https://api.github.com/repos/sharkbeemaker/Quota-Dashboard/dispatches \
+       -d @-
+   ```
+   推送后工作流会立即合并并缓存最新快照，后续 15 分钟云端轮询也会持续保留 Antigravity 的实时刷新倒计时，并在额度达到阈值或即将刷新时一并推送 QQ。
+2. **手动粘贴更新**：在 GitHub Actions → `Poll AI Quotas & Deploy Pages` → `Run workflow` 中直接粘贴 `agy usage --json` 输出。
+3. **自托管 Runner 直采**：如果你使用自己的电脑/服务器作为 GitHub Self-Hosted Runner 并已执行 `agy login`，可在 Variables 中设置 `ANTIGRAVITY_CLI_ENABLED=true`。
+
+---
+
+### 3. 配置手机 QQ 推送（二选一或同时启用）
+
+#### 方案 A：Qmsg 酱（最简单，零服务器）
+
+1. 注册并绑定 Qmsg 酱，获取你的 `KEY`。
+2. 添加 GitHub Secret：
+   - `QQ_QMSG_KEY`：你的 Qmsg 酱 Key
+   - `QQ_QMSG_QQ`：（可选）指定接收消息的 QQ 号
+3. （可选 Variable）`QQ_QMSG_MODE`：`send`（私聊，默认）或 `group`（群推送）。
+
+#### 方案 B：OneBot v11 / NapCat / Lagrange（自建机器人，支持完整链接与群推送）
+
+| Secret 名称 | 说明 |
+| --- | --- |
+| `QQ_ONEBOT_URL` | 正向 HTTP 接口地址（如 `https://your-bot.example.com:3000`） |
+| `QQ_ONEBOT_TOKEN` | （可选）OneBot HTTP Access Token（Bearer 鉴权） |
+| `QQ_ONEBOT_USER_ID` | 接收私聊推送的 QQ 号 |
+| `QQ_ONEBOT_GROUP_ID` | （可选）接收群聊推送的 QQ 群号 |
+
+#### 推送规则自定义（Settings → Variables）
+
+| Variable 名称 | 默认值 | 说明 |
+| --- | --- | --- |
+| `NOTIFY_LOW_THRESHOLD` | `20` | 任意窗口剩余 ≤ 该百分比时推送低额度预警（每个刷新周期仅提醒一次） |
+| `NOTIFY_CRITICAL_THRESHOLD` | `5` | 任意窗口剩余 ≤ 该百分比时推送告急提醒 |
+| `NOTIFY_RESET_SOON_MINUTES` | `30` | 已消耗窗口距离刷新 ≤ 该分钟数时推送「即将刷新」提醒 |
+| `NOTIFY_DIGEST_HOURS` | 空 | 定时全量汇总播报小时列表（如 `9,21` 表示早 9 点与晚 9 点推送） |
+| `NOTIFY_TIMEZONE` | `Asia/Shanghai` | QQ 通知消息中的时间显示时区 |
+
+---
+
+### 4. 隐私加密与手机 PWA 安装
+
+- **开启端到端加密**：在 GitHub Secrets 中新增 `DASHBOARD_PASSPHRASE`（任意强口令）。下次工作流运行后，Pages 中仅发布 `quota.enc.json`，打开网页需输入口令在浏览器本地解密，支持勾选「记住设备」。
+- **安装为手机 App（PWA）**：
+  - **iOS Safari**：打开网站 → 点击底部分享按钮 → **添加到主屏幕**。
+  - **Android Chrome / Edge**：打开网站 → 点击右上角菜单 → **安装应用 / 添加到主屏幕**。
+- **手机端一键远程采集与测试 QQ 推送**：点击网页右上角「**推送与控制**」，填入本仓库具 `Actions: Write` 权限的 PAT（仅存本机浏览器），即可随时在手机上触发立即抓取或发送 QQ 测试消息。
+
+---
+
+## 本地开发与测试
+
+```bash
+# 运行全部单元测试（覆盖 4 个采集器解析、太平洋午夜 DST、AES-GCM 加密、QQ 推送防刷屏）
+npm test
+
+# 构建静态站点并启动本地预览 (http://localhost:4173)
+npm run build:site
+npm run dev
+```

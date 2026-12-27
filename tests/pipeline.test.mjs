@@ -1,0 +1,185 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { decryptJsonPayload, encryptJsonPayload } from "../scripts/lib/crypto.mjs";
+import { sanitizeText } from "../scripts/lib/schema.mjs";
+import {
+  dispatchNotifications,
+  evaluateNotificationEvents,
+  formatQqNotificationMessage,
+  sanitizeForQmsg,
+} from "../scripts/notify.mjs";
+import { decryptEnvelopeWeb } from "../web/crypto-web.js";
+
+test("Encryption: Node AES-256-GCM payload decrypts identically in Node and browser WebCrypto", async () => {
+  const payload = {
+    schemaVersion: 1,
+    providers: [{ id: "codex", remaining: 68.5 }],
+    zh: "剩余额度与刷新距离",
+  };
+  const passphrase = "super-secret-quota-passphrase-2026";
+  const envelope = encryptJsonPayload(payload, passphrase);
+
+  assert.equal(envelope.encrypted, true);
+  assert.equal(envelope.alg, "AES-256-GCM");
+
+  // 1. Node decryption
+  const nodeOut = decryptJsonPayload(envelope, passphrase);
+  assert.deepEqual(nodeOut, payload);
+
+  // 2. Browser WebCrypto decryption (simulate window.crypto = globalThis.crypto)
+  globalThis.window = { crypto: globalThis.crypto };
+  try {
+    const webOut = await decryptEnvelopeWeb(envelope, passphrase);
+    assert.deepEqual(webOut, payload);
+  } finally {
+    delete globalThis.window;
+  }
+
+  // Wrong passphrase must fail
+  assert.throws(() => decryptJsonPayload(envelope, "wrong-passphrase"));
+});
+
+test("Sanitizer: redacts emails, Bearer tokens, cookies, and Google API keys", () => {
+  const dirty =
+    "Auth error for user@example.com with Bearer eyJhbGciOi.payload.sig and __Secure-1PSID=abcd1234; key AIzaSyB1234567890abcdefghijk";
+  const clean = sanitizeText(dirty);
+  assert.ok(!clean.includes("user@example.com"));
+  assert.ok(!clean.includes("eyJhbGciOi"));
+  assert.ok(!clean.includes("abcd1234"));
+  assert.ok(!clean.includes("AIzaSyB"));
+});
+
+test("QQ Notifier: triggers low-quota, reset-imminent, and refreshed events once per cycle without spam", () => {
+  const now = new Date("2026-12-27T13:00:00Z");
+  const prevSnapshot = {
+    generatedAt: "2026-12-27T12:45:00Z",
+    providers: [
+      {
+        id: "codex",
+        name: "OpenAI Codex",
+        status: "ok",
+        windows: [
+          { id: "codex-primary", label: "5 小时窗口", remainingPercent: 25, resetsAt: "2026-12-27T13:20:00Z" },
+        ],
+      },
+      {
+        id: "gemini-web",
+        name: "Gemini App 网页端",
+        status: "ok",
+        windows: [
+          { id: "gemini-web-5h", label: "5 小时窗口", remainingPercent: 30, resetsAt: "2026-12-27T12:55:00Z" },
+        ],
+      },
+    ],
+  };
+
+  const currentSnapshot = {
+    generatedAt: now.toISOString(),
+    providers: [
+      {
+        id: "codex",
+        name: "OpenAI Codex",
+        status: "ok",
+        windows: [
+          // 14% remaining (low!) AND resets in 20 min (reset_imminent!)
+          { id: "codex-primary", label: "5 小时窗口", remainingPercent: 14, resetsAt: "2026-12-27T13:20:00Z" },
+        ],
+      },
+      {
+        id: "gemini-web",
+        name: "Gemini App 网页端",
+        status: "ok",
+        windows: [
+          // Jumped from 30% -> 100% (quota_refreshed!)
+          { id: "gemini-web-5h", label: "5 小时窗口", remainingPercent: 100, resetsAt: "2026-12-27T18:00:00Z" },
+        ],
+      },
+    ],
+  };
+
+  const first = evaluateNotificationEvents({
+    snapshot: currentSnapshot,
+    previousSnapshot: prevSnapshot,
+    state: {},
+    now,
+  });
+
+  const types = first.events.map((e) => e.type).sort();
+  assert.deepEqual(types, ["low_quota", "quota_refreshed", "reset_imminent"]);
+
+  // Second run 5 minutes later in same reset cycle must NOT repeat any alert
+  const second = evaluateNotificationEvents({
+    snapshot: currentSnapshot,
+    previousSnapshot: currentSnapshot,
+    state: first.nextState,
+    now: new Date("2026-12-27T13:05:00Z"),
+  });
+  assert.equal(second.events.length, 0);
+});
+
+test("QQ Notifier: formats OneBot with link and strips URLs for Qmsg anti-spam", async () => {
+  const snapshot = {
+    generatedAt: "2026-12-27T13:00:00Z",
+    providers: [
+      {
+        id: "codex",
+        name: "OpenAI Codex",
+        plan: "Plus",
+        status: "ok",
+        windows: [
+          { id: "codex-primary", label: "5 小时窗口", remainingPercent: 48, resetsAt: "2026-12-27T15:30:00Z" },
+        ],
+      },
+    ],
+  };
+
+  const events = [{ type: "test", title: "手动测试推送", detail: "测试 QQ 通道" }];
+  const onebotText = formatQqNotificationMessage({
+    snapshot,
+    events,
+    dashboardUrl: "https://sharkbeemaker.github.io/Quota-Dashboard/",
+    now: new Date("2026-12-27T13:00:00Z"),
+    forQmsg: false,
+  });
+  assert.ok(onebotText.includes("https://sharkbeemaker.github.io/Quota-Dashboard/"));
+  assert.ok(onebotText.includes("剩余 48%"));
+
+  const qmsgText = formatQqNotificationMessage({
+    snapshot,
+    events,
+    dashboardUrl: "https://sharkbeemaker.github.io/Quota-Dashboard/",
+    now: new Date("2026-12-27T13:00:00Z"),
+    forQmsg: true,
+  });
+  assert.ok(!qmsgText.includes("https://"));
+  assert.equal(sanitizeForQmsg("visit https://example.com at 1.2.3.4:8080"), "visit [面板链接已省略] at [地址已省略]");
+
+  // Verify HTTP dispatch to both OneBot and Qmsg
+  const sentRequests = [];
+  const mockFetch = async (url, opts) => {
+    sentRequests.push({ url, body: opts.body, auth: opts.headers?.Authorization });
+    if (url.includes("send_private_msg")) {
+      return new Response(JSON.stringify({ status: "ok", retcode: 0 }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ success: true, reason: "ok" }), { status: 200 });
+  };
+
+  const res = await dispatchNotifications({
+    snapshot,
+    mode: "test",
+    env: {
+      QQ_ONEBOT_URL: "https://bot.internal:3000",
+      QQ_ONEBOT_TOKEN: "secret_tok",
+      QQ_ONEBOT_USER_ID: "12345678",
+      QQ_QMSG_KEY: "qmsg_fake_key",
+      DASHBOARD_PUBLIC_URL: "https://sharkbeemaker.github.io/Quota-Dashboard/",
+    },
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(res.sent, true);
+  assert.equal(res.deliveryResults.length, 2);
+  assert.ok(res.deliveryResults.every((r) => r.ok));
+  assert.equal(sentRequests[0].auth, "Bearer secret_tok");
+  assert.ok(sentRequests[1].url.includes("/send/qmsg_fake_key"));
+});

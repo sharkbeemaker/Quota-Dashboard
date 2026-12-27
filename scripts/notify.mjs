@@ -1,0 +1,532 @@
+/**
+ * QQ Mobile Push Notification Engine (OneBot v11 / NapCat / Lagrange + Qmsg 酱 + optional Webhook).
+ *
+ * Anti-spam state machine tracks sent alerts per window reset cycle so 15-minute cron runs
+ * never flood QQ, while still alerting immediately on:
+ *   - Low quota (<= NOTIFY_LOW_THRESHOLD, default 20%)
+ *   - Critical quota (<= NOTIFY_CRITICAL_THRESHOLD, default 5%)
+ *   - Reset imminent (depleted/used window resetting within NOTIFY_RESET_SOON_MINUTES, default 30m)
+ *   - Quota refreshed (window recovered to >= 95% or jumped +30% after being < 80%)
+ *   - Auth expired (6-hour cooldown per provider)
+ *   - Scheduled daily digest (NOTIFY_DIGEST_HOURS, e.g. "9,21")
+ *   - Manual test / force dispatch
+ */
+
+import { formatDurationZh, formatTimeInZone, getDateKeyInZone, getHourInZone, parseIsoDate } from "./lib/time.mjs";
+
+const DEFAULT_TIMEZONE = "Asia/Shanghai";
+
+export function getConfiguredChannels(env = process.env) {
+  const channels = [];
+  if (env.QQ_ONEBOT_URL && (env.QQ_ONEBOT_USER_ID || env.QQ_ONEBOT_GROUP_ID)) {
+    channels.push("OneBot / NapCat");
+  }
+  if (env.QQ_QMSG_KEY) {
+    channels.push("Qmsg 酱");
+  }
+  if (env.NOTIFY_WEBHOOK_URL) {
+    channels.push("Webhook");
+  }
+  return channels;
+}
+
+function parseNumberEnv(val, fallback) {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function parseHoursEnv(val) {
+  if (!val || typeof val !== "string") return [];
+  return val
+    .split(/[,，\s]+/)
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isInteger(n) && n >= 0 && n <= 23);
+}
+
+/**
+ * Evaluate which notification events should fire on this polling tick.
+ * Mutates and returns updated `nextState` for persistence in notify-state.json.
+ */
+export function evaluateNotificationEvents({
+  snapshot,
+  previousSnapshot = null,
+  state = {},
+  env = process.env,
+  now = new Date(),
+  mode = "smart",
+}) {
+  const timeZone = (env.NOTIFY_TIMEZONE || DEFAULT_TIMEZONE).trim();
+  const lowThreshold = parseNumberEnv(env.NOTIFY_LOW_THRESHOLD, 20);
+  const criticalThreshold = parseNumberEnv(env.NOTIFY_CRITICAL_THRESHOLD, 5);
+  const resetSoonMinutes = parseNumberEnv(env.NOTIFY_RESET_SOON_MINUTES, 30);
+  const digestHours = parseHoursEnv(env.NOTIFY_DIGEST_HOURS || "");
+
+  const nextState = {
+    sentAlerts: { ...(state?.sentAlerts || {}) },
+    authAlerts: { ...(state?.authAlerts || {}) },
+    lastDigestKey: state?.lastDigestKey || null,
+  };
+
+  // Prune stale sentAlerts entries older than 14 days
+  const pruneCutoff = now.getTime() - 14 * 86400000;
+  for (const [k, ts] of Object.entries(nextState.sentAlerts)) {
+    if (typeof ts === "number" && ts < pruneCutoff) {
+      delete nextState.sentAlerts[k];
+    }
+  }
+
+  const events = [];
+
+  if (mode === "test") {
+    events.push({
+      type: "test",
+      severity: "info",
+      title: "手动测试推送",
+      detail: "QQ 推送通道连通性测试成功",
+    });
+    return { events, nextState, timeZone };
+  }
+
+  if (mode === "digest") {
+    events.push({
+      type: "digest",
+      severity: "info",
+      title: "手动汇总播报",
+      detail: "当前所有 Agent 剩余额度与刷新倒计时汇总",
+    });
+    return { events, nextState, timeZone };
+  }
+
+  // Index previous windows for delta/refresh comparison
+  const prevWindowMap = new Map();
+  if (previousSnapshot?.providers) {
+    for (const p of previousSnapshot.providers) {
+      for (const w of p.windows || []) {
+        prevWindowMap.set(`${p.id}:${w.id}`, w);
+      }
+    }
+  }
+
+  const nowMs = now.getTime();
+  const todayKey = getDateKeyInZone(now, timeZone);
+
+  for (const p of snapshot.providers || []) {
+    if (p.status === "unconfigured") continue;
+
+    // Auth expiry alert (6-hour cooldown)
+    if (p.status === "auth_expired") {
+      const lastAuthAt = nextState.authAlerts[p.id] || 0;
+      if (nowMs - lastAuthAt > 6 * 3600000) {
+        nextState.authAlerts[p.id] = nowMs;
+        events.push({
+          type: "auth_expired",
+          severity: "critical",
+          providerId: p.id,
+          title: `${p.name} 凭证已失效`,
+          detail: `${p.name} 鉴权失败，请更新 GitHub Secrets（${p.message || "凭证已过期"}）`,
+        });
+      }
+      continue;
+    } else if (p.status === "ok" && nextState.authAlerts[p.id]) {
+      delete nextState.authAlerts[p.id];
+    }
+
+    for (const w of p.windows || []) {
+      if (w.disabled) continue;
+      const keyBase = `${p.id}:${w.id}`;
+      const cycleKey = w.resetsAt ? `${keyBase}:${w.resetsAt.slice(0, 16)}` : `${keyBase}:${todayKey}`;
+      const prev = prevWindowMap.get(keyBase);
+      const rem = w.remainingPercent;
+      const resetDate = parseIsoDate(w.resetsAt);
+      const msToReset = resetDate ? resetDate.getTime() - nowMs : null;
+
+      // 1. Quota Refreshed detection
+      if (
+        rem != null &&
+        prev?.remainingPercent != null &&
+        prev.remainingPercent < 80 &&
+        (rem >= 95 || rem - prev.remainingPercent >= 30)
+      ) {
+        const refreshAlertKey = `refreshed:${cycleKey}`;
+        if (!nextState.sentAlerts[refreshAlertKey]) {
+          nextState.sentAlerts[refreshAlertKey] = nowMs;
+          events.push({
+            type: "quota_refreshed",
+            severity: "success",
+            providerId: p.id,
+            title: `${p.name} 额度已刷新`,
+            detail: `${p.name} · ${w.label} 已恢复至 ${rem}%（此前 ${prev.remainingPercent}%）`,
+          });
+        }
+      }
+
+      // 2. Critical & Low Quota alerts
+      if (rem != null && rem <= criticalThreshold) {
+        const critKey = `critical:${cycleKey}`;
+        if (!nextState.sentAlerts[critKey]) {
+          nextState.sentAlerts[critKey] = nowMs;
+          const dist = msToReset != null ? `，距离刷新 ${formatDurationZh(msToReset)}` : "";
+          events.push({
+            type: "critical_quota",
+            severity: "critical",
+            providerId: p.id,
+            title: `${p.name} 额度告急`,
+            detail: `${p.name} · ${w.label} 仅剩 ${rem}%${dist}`,
+          });
+        }
+      } else if (rem != null && rem <= lowThreshold) {
+        const lowKey = `low:${cycleKey}`;
+        if (!nextState.sentAlerts[lowKey]) {
+          nextState.sentAlerts[lowKey] = nowMs;
+          const dist = msToReset != null ? `，距离刷新 ${formatDurationZh(msToReset)}` : "";
+          events.push({
+            type: "low_quota",
+            severity: "warning",
+            providerId: p.id,
+            title: `${p.name} 低额度预警`,
+            detail: `${p.name} · ${w.label} 剩余 ${rem}%${dist}`,
+          });
+        }
+      }
+
+      // 3. Reset Imminent alert (for windows below 60% remaining)
+      if (
+        msToReset != null &&
+        msToReset > 0 &&
+        msToReset <= resetSoonMinutes * 60000 &&
+        (rem == null || rem < 60)
+      ) {
+        const soonKey = `reset_soon:${cycleKey}`;
+        if (!nextState.sentAlerts[soonKey]) {
+          nextState.sentAlerts[soonKey] = nowMs;
+          events.push({
+            type: "reset_imminent",
+            severity: "info",
+            providerId: p.id,
+            title: `${p.name} 即将刷新`,
+            detail: `${p.name} · ${w.label} 将在 ${formatDurationZh(msToReset)} 后刷新（${formatTimeInZone(resetDate, timeZone)}）`,
+          });
+        }
+      }
+    }
+  }
+
+  // 4. Scheduled daily digest check
+  if (digestHours.length > 0) {
+    const currentHour = getHourInZone(now, timeZone);
+    const digestKey = `${todayKey}-${currentHour}`;
+    if (digestHours.includes(currentHour) && nextState.lastDigestKey !== digestKey) {
+      nextState.lastDigestKey = digestKey;
+      events.push({
+        type: "digest",
+        severity: "info",
+        title: "定时额度播报",
+        detail: `${String(currentHour).padStart(2, "0")}:00 定时汇总`,
+      });
+    }
+  }
+
+  return { events, nextState, timeZone };
+}
+
+function statusEmoji(status, lowestRem) {
+  if (status === "auth_expired" || status === "error") return "🔴";
+  if (status === "rate_limited") return "🟠";
+  if (status === "unconfigured") return "⚪";
+  if (lowestRem != null && lowestRem <= 15) return "🔴";
+  if (lowestRem != null && lowestRem <= 35) return "🟡";
+  return "🟢";
+}
+
+/**
+ * Strip URLs & bare IPs for Qmsg 酱 anti-ban compliance.
+ */
+export function sanitizeForQmsg(text) {
+  return String(text || "")
+    .replace(/https?:\/\/[^\s]+/gi, "[面板链接已省略]")
+    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g, "[地址已省略]");
+}
+
+export function formatQqNotificationMessage({
+  snapshot,
+  events,
+  timeZone = DEFAULT_TIMEZONE,
+  dashboardUrl = "",
+  now = new Date(),
+  forQmsg = false,
+}) {
+  const headline = events.length === 1 ? events[0].title : `共 ${events.length} 条额度动态`;
+  const lines = [`📊 Agent 额度通知 · ${headline}`, "────────────────"];
+
+  if (events.length > 0) {
+    lines.push("⚡ 触发事件：");
+    for (const ev of events) {
+      lines.push(`• ${ev.detail}`);
+    }
+    lines.push("");
+  }
+
+  lines.push("📋 当前各 Agent 剩余与刷新距离：");
+  const nowMs = now.getTime();
+
+  for (const p of snapshot.providers || []) {
+    if (p.status === "unconfigured") continue;
+    const lowest = (p.windows || []).reduce((acc, w) => {
+      if (w.remainingPercent == null) return acc;
+      return acc == null ? w.remainingPercent : Math.min(acc, w.remainingPercent);
+    }, null);
+
+    const badge = statusEmoji(p.status, lowest);
+    const planText = p.plan ? ` (${p.plan})` : "";
+    lines.push(`${badge} ${p.name}${planText}`);
+
+    if (p.status !== "ok" && p.status !== "stale") {
+      lines.push(`   状态异常：${p.message || p.status}`);
+      continue;
+    }
+
+    for (const w of p.windows || []) {
+      if (w.disabled) continue;
+      const pctText =
+        w.remainingPercent != null
+          ? `剩余 ${w.remainingPercent}%`
+          : w.limitCount != null
+            ? `上限 ${w.limitCount}${w.unit ? ` ${w.unit}` : ""}`
+            : "监测中";
+
+      const countSuffix =
+        w.usedCount != null && w.limitCount != null ? ` (${w.usedCount}/${w.limitCount})` : "";
+
+      let resetPart = "";
+      if (w.resetsAt) {
+        const rd = parseIsoDate(w.resetsAt);
+        if (rd) {
+          const diff = rd.getTime() - nowMs;
+          resetPart = ` · 距刷新 ${formatDurationZh(diff)} (${formatTimeInZone(rd, timeZone)})`;
+        }
+      }
+      lines.push(`   • ${w.label}：${pctText}${countSuffix}${resetPart}`);
+    }
+  }
+
+  lines.push("");
+  lines.push(`🕒 同步时间：${formatTimeInZone(snapshot.generatedAt || now, timeZone)} (${timeZone})`);
+  if (dashboardUrl && !forQmsg) {
+    lines.push(`🔗 查看面板：${dashboardUrl}`);
+  }
+
+  const rawText = lines.join("\n");
+  return forQmsg ? sanitizeForQmsg(rawText) : rawText;
+}
+
+async function sendOneBot({ url, token, userId, groupId, message, fetchImpl = fetch }) {
+  const baseUrl = url.replace(/\/+$/, "");
+  const headers = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  const targets = [];
+  if (userId) {
+    targets.push({
+      endpoint: `${baseUrl}/send_private_msg`,
+      payload: { user_id: Number(userId), message },
+      label: "OneBot 私聊",
+    });
+  }
+  if (groupId) {
+    targets.push({
+      endpoint: `${baseUrl}/send_group_msg`,
+      payload: { group_id: Number(groupId), message },
+      label: "OneBot 群聊",
+    });
+  }
+
+  const results = [];
+  for (const t of targets) {
+    const res = await fetchImpl(t.endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(t.payload),
+      signal: AbortSignal.timeout(15000),
+    });
+    const text = await res.text().catch(() => "");
+    let ok = res.ok;
+    let detail = `HTTP ${res.status}`;
+    try {
+      const json = JSON.parse(text);
+      if (json.status === "failed" || (typeof json.retcode === "number" && json.retcode !== 0)) {
+        ok = false;
+        detail = json.message || json.wording || `retcode=${json.retcode}`;
+      }
+    } catch {
+      // non-JSON response
+    }
+    results.push({ channel: t.label, ok, detail });
+  }
+  return results;
+}
+
+async function sendQmsg({ key, qq, mode = "send", baseUrl = "https://qmsg.zendee.cn", message, fetchImpl = fetch }) {
+  const safeMode = mode === "group" ? "group" : "send";
+  const endpoint = `${baseUrl.replace(/\/+$/, "")}/${safeMode}/${encodeURIComponent(key)}`;
+  const form = new URLSearchParams({ msg: message });
+  if (qq) form.set("qq", String(qq).trim());
+
+  const res = await fetchImpl(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
+    signal: AbortSignal.timeout(15000),
+  });
+
+  const text = await res.text().catch(() => "");
+  let ok = res.ok;
+  let detail = `HTTP ${res.status}`;
+  try {
+    const json = JSON.parse(text);
+    ok = Boolean(json.success);
+    detail = json.reason || detail;
+  } catch {
+    // ignore parse failure
+  }
+  return [{ channel: safeMode === "group" ? "Qmsg 群推送" : "Qmsg 私聊", ok, detail }];
+}
+
+async function sendGenericWebhook({ url, message, events, snapshot, fetchImpl = fetch }) {
+  const res = await fetchImpl(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      title: events[0]?.title || "Agent 额度通知",
+      message,
+      events,
+      generatedAt: snapshot.generatedAt,
+      summary: snapshot.summary,
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  return [{ channel: "Webhook", ok: res.ok, detail: `HTTP ${res.status}` }];
+}
+
+export async function dispatchNotifications({
+  snapshot,
+  previousSnapshot = null,
+  state = {},
+  env = process.env,
+  now = new Date(),
+  mode = "smart",
+  fetchImpl = fetch,
+}) {
+  const configuredChannels = getConfiguredChannels(env);
+  const { events, nextState, timeZone } = evaluateNotificationEvents({
+    snapshot,
+    previousSnapshot,
+    state,
+    env,
+    now,
+    mode,
+  });
+
+  if (events.length === 0 || configuredChannels.length === 0) {
+    return {
+      sent: false,
+      events,
+      nextState,
+      deliveryResults: [],
+      summary: {
+        configuredChannels,
+        lastSentAt: state?.lastSentAt || null,
+        lastEvents: state?.lastEvents || [],
+        lastSuccess: state?.lastSuccess ?? null,
+      },
+    };
+  }
+
+  const dashboardUrl = (env.DASHBOARD_PUBLIC_URL || "").trim();
+  const fullMsg = formatQqNotificationMessage({
+    snapshot,
+    events,
+    timeZone,
+    dashboardUrl,
+    now,
+    forQmsg: false,
+  });
+  const qmsgMsg = formatQqNotificationMessage({
+    snapshot,
+    events,
+    timeZone,
+    dashboardUrl,
+    now,
+    forQmsg: true,
+  });
+
+  const deliveryResults = [];
+
+  if (env.QQ_ONEBOT_URL && (env.QQ_ONEBOT_USER_ID || env.QQ_ONEBOT_GROUP_ID)) {
+    try {
+      const r = await sendOneBot({
+        url: env.QQ_ONEBOT_URL,
+        token: env.QQ_ONEBOT_TOKEN || "",
+        userId: env.QQ_ONEBOT_USER_ID || "",
+        groupId: env.QQ_ONEBOT_GROUP_ID || "",
+        message: fullMsg,
+        fetchImpl,
+      });
+      deliveryResults.push(...r);
+    } catch (err) {
+      deliveryResults.push({ channel: "OneBot / NapCat", ok: false, detail: err.message });
+    }
+  }
+
+  if (env.QQ_QMSG_KEY) {
+    try {
+      const r = await sendQmsg({
+        key: env.QQ_QMSG_KEY,
+        qq: env.QQ_QMSG_QQ || "",
+        mode: env.QQ_QMSG_MODE || "send",
+        baseUrl: env.QQ_QMSG_BASE_URL || "https://qmsg.zendee.cn",
+        message: qmsgMsg,
+        fetchImpl,
+      });
+      deliveryResults.push(...r);
+    } catch (err) {
+      deliveryResults.push({ channel: "Qmsg 酱", ok: false, detail: err.message });
+    }
+  }
+
+  if (env.NOTIFY_WEBHOOK_URL) {
+    try {
+      const r = await sendGenericWebhook({
+        url: env.NOTIFY_WEBHOOK_URL,
+        message: fullMsg,
+        events,
+        snapshot,
+        fetchImpl,
+      });
+      deliveryResults.push(...r);
+    } catch (err) {
+      deliveryResults.push({ channel: "Webhook", ok: false, detail: err.message });
+    }
+  }
+
+  const anySuccess = deliveryResults.some((r) => r.ok);
+  const sentAt = now.toISOString();
+  const eventTitles = events.map((e) => e.title);
+
+  nextState.lastSentAt = sentAt;
+  nextState.lastEvents = eventTitles;
+  nextState.lastSuccess = anySuccess;
+
+  return {
+    sent: true,
+    events,
+    nextState,
+    deliveryResults,
+    summary: {
+      configuredChannels,
+      lastSentAt: sentAt,
+      lastEvents: eventTitles,
+      lastSuccess: anySuccess,
+      channelsDetail: deliveryResults.map((r) => ({ channel: r.channel, ok: r.ok })),
+    },
+  };
+}

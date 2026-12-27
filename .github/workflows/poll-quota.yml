@@ -1,0 +1,182 @@
+name: Poll AI Quotas & Deploy Pages
+
+on:
+  schedule:
+    # Poll every 15 minutes (UTC)
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      notify_mode:
+        description: "QQ 推送模式 (smart=按阈值智能提醒 / digest=立即汇总 / test=测试连通性)"
+        required: false
+        default: "smart"
+        type: choice
+        options:
+          - smart
+          - digest
+          - test
+      antigravity_json:
+        description: "（可选）手动粘贴 agy usage --json 输出以更新 Antigravity 额度"
+        required: false
+        default: ""
+        type: string
+  repository_dispatch:
+    types:
+      - antigravity-snapshot
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "quota-dashboard-pages"
+  cancel-in-progress: false
+
+jobs:
+  collect-and-deploy:
+    name: Collect Quotas, Notify QQ & Publish Pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Checkout main repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Restore previous quota-data branch (if exists)
+        run: |
+          mkdir -p data
+          if git ls-remote --exit-code --heads origin quota-data >/dev/null 2>&1; then
+            git fetch origin quota-data:refs/remotes/origin/quota-data --depth=1
+            git archive origin/quota-data | tar -x -C data
+            echo "Restored previous data from quota-data branch."
+          else
+            echo "No quota-data branch yet; starting fresh."
+          fi
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Prepare Antigravity dispatch payload (if triggered)
+        id: agy_payload
+        env:
+          DISPATCH_SNAPSHOT: ${{ toJSON(github.event.client_payload.snapshot) }}
+          MANUAL_SNAPSHOT: ${{ github.event.inputs.antigravity_json }}
+          SECRET_SNAPSHOT: ${{ secrets.ANTIGRAVITY_SNAPSHOT_JSON }}
+        run: |
+          if [ -n "$MANUAL_SNAPSHOT" ]; then
+            echo "$MANUAL_SNAPSHOT" > /tmp/agy-snapshot.json
+          elif [ "$DISPATCH_SNAPSHOT" != "null" ] && [ -n "$DISPATCH_SNAPSHOT" ]; then
+            echo "$DISPATCH_SNAPSHOT" > /tmp/agy-snapshot.json
+          elif [ -n "$SECRET_SNAPSHOT" ]; then
+            echo "$SECRET_SNAPSHOT" > /tmp/agy-snapshot.json
+          fi
+
+      - name: Collect quotas & evaluate QQ notifications
+        env:
+          # Notification mode
+          NOTIFY_MODE: ${{ github.event.inputs.notify_mode || 'smart' }}
+          ROTATED_SECRET_FILE: /tmp/codex-rotated-secret.json
+
+          # OpenAI Codex
+          CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+          CODEX_ACCESS_TOKEN: ${{ secrets.CODEX_ACCESS_TOKEN }}
+          CODEX_REFRESH_TOKEN: ${{ secrets.CODEX_REFRESH_TOKEN }}
+          CODEX_ACCOUNT_ID: ${{ secrets.CODEX_ACCOUNT_ID }}
+          CODEX_BASE_URL: ${{ vars.CODEX_BASE_URL }}
+
+          # Google Antigravity
+          ANTIGRAVITY_CLI_ENABLED: ${{ vars.ANTIGRAVITY_CLI_ENABLED }}
+
+          # Gemini App Web (gemini.google.com/usage)
+          GEMINI_WEB_COOKIE: ${{ secrets.GEMINI_WEB_COOKIE }}
+          GEMINI_WEB_ACCOUNT_INDEX: ${{ vars.GEMINI_WEB_ACCOUNT_INDEX }}
+
+          # Gemini API / AI Studio
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_API_GCP_SA_JSON: ${{ secrets.GEMINI_API_GCP_SA_JSON }}
+          GEMINI_API_PROJECT_ID: ${{ vars.GEMINI_API_PROJECT_ID }}
+          GEMINI_API_TIER: ${{ vars.GEMINI_API_TIER }}
+          GEMINI_API_DAILY_LIMIT: ${{ vars.GEMINI_API_DAILY_LIMIT }}
+
+          # QQ Push Notifications (OneBot / NapCat & Qmsg 酱)
+          QQ_ONEBOT_URL: ${{ secrets.QQ_ONEBOT_URL }}
+          QQ_ONEBOT_TOKEN: ${{ secrets.QQ_ONEBOT_TOKEN }}
+          QQ_ONEBOT_USER_ID: ${{ secrets.QQ_ONEBOT_USER_ID }}
+          QQ_ONEBOT_GROUP_ID: ${{ secrets.QQ_ONEBOT_GROUP_ID }}
+          QQ_QMSG_KEY: ${{ secrets.QQ_QMSG_KEY }}
+          QQ_QMSG_QQ: ${{ secrets.QQ_QMSG_QQ }}
+          QQ_QMSG_MODE: ${{ vars.QQ_QMSG_MODE }}
+          QQ_QMSG_BASE_URL: ${{ vars.QQ_QMSG_BASE_URL }}
+          NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
+
+          # Alert tuning & dashboard metadata
+          NOTIFY_LOW_THRESHOLD: ${{ vars.NOTIFY_LOW_THRESHOLD }}
+          NOTIFY_CRITICAL_THRESHOLD: ${{ vars.NOTIFY_CRITICAL_THRESHOLD }}
+          NOTIFY_RESET_SOON_MINUTES: ${{ vars.NOTIFY_RESET_SOON_MINUTES }}
+          NOTIFY_DIGEST_HOURS: ${{ vars.NOTIFY_DIGEST_HOURS }}
+          NOTIFY_TIMEZONE: ${{ vars.NOTIFY_TIMEZONE || 'Asia/Shanghai' }}
+          DASHBOARD_PUBLIC_URL: ${{ vars.DASHBOARD_PUBLIC_URL || format('https://{0}.github.io/{1}/', github.repository_owner, github.event.repository.name) }}
+          POLL_INTERVAL_MINUTES: "15"
+
+          # Optional AES-256-GCM Privacy Passphrase
+          DASHBOARD_PASSPHRASE: ${{ secrets.DASHBOARD_PASSPHRASE }}
+        run: |
+          if [ -f /tmp/agy-snapshot.json ]; then
+            export ANTIGRAVITY_SNAPSHOT_JSON="$(cat /tmp/agy-snapshot.json)"
+          fi
+          node scripts/collect.mjs --data-dir data --mode "$NOTIFY_MODE" --rotated-secret-file "$ROTATED_SECRET_FILE"
+
+      - name: Persist rotated Codex OAuth secret (if GH_SECRETS_PAT is provided)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GH_SECRETS_PAT }}
+        run: |
+          if [ -f /tmp/codex-rotated-secret.json ]; then
+            if [ -n "$GH_TOKEN" ]; then
+              SECRET_NAME="$(node -e 'console.log(JSON.parse(require("fs").readFileSync("/tmp/codex-rotated-secret.json","utf8")).name)')"
+              node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync("/tmp/codex-rotated-secret.json","utf8")).value)' | \
+                gh secret set "$SECRET_NAME" --repo "${{ github.repository }}"
+              echo "Automatically rotated repository secret: $SECRET_NAME"
+            else
+              echo "::notice::Codex access token was refreshed during this run. Configure GH_SECRETS_PAT (Actions Secrets write) to persist rotated refresh tokens automatically."
+            fi
+            rm -f /tmp/codex-rotated-secret.json
+          fi
+          rm -f /tmp/agy-snapshot.json
+
+      - name: Save updated snapshots to orphan quota-data branch
+        run: |
+          WORK_DIR="$(mktemp -d)"
+          cp -r data/. "$WORK_DIR/"
+          cd "$WORK_DIR"
+          git init -b quota-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore(data): update quota snapshot $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git push --force origin quota-data
+
+      - name: Build static site bundle
+        env:
+          DASHBOARD_PASSPHRASE: ${{ secrets.DASHBOARD_PASSPHRASE }}
+        run: node scripts/build-site.mjs
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "_site"
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

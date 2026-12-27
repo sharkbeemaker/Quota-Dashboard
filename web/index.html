@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Quota Pulse · AI Agent 额度与刷新监控台</title>
+  <meta name="description" content="实时监控 OpenAI Codex、Google Antigravity、Gemini App 与 Gemini API 剩余额度及精确刷新倒计时，支持 QQ 推送提醒与手机 PWA 安装。" />
+  <meta name="theme-color" content="#F6F5F0" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#0F1114" media="(prefers-color-scheme: dark)" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Quota Pulse" />
+
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap" rel="stylesheet" />
+
+  <link rel="stylesheet" href="./styles.css" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("qp_theme");
+        var preferDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+        var theme = saved === "dark" || saved === "light" ? saved : (preferDark ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (e) {}
+    })();
+  </script>
+</head>
+<body>
+  <!-- Client-side AES-256-GCM Unlock Screen (shown only when data/meta.json has encrypted: true) -->
+  <section id="unlock-view" class="unlock-overlay" hidden aria-label="私密面板解锁">
+    <div class="unlock-card">
+      <div class="unlock-brand">
+        <svg class="brand-icon" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="28" height="28" rx="8" stroke="currentColor" stroke-width="2" />
+          <path d="M8 18h4l2.5-7 3.5 12 2.5-5H24" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+        <div>
+          <h2>Quota Pulse</h2>
+          <p class="muted-text">此面板数据已启用 AES-256-GCM 端到端加密</p>
+        </div>
+      </div>
+      <form id="unlock-form" class="unlock-form">
+        <label class="field-label" for="passphrase-input">访问口令 (DASHBOARD_PASSPHRASE)</label>
+        <input
+          id="passphrase-input"
+          class="text-input"
+          type="password"
+          autocomplete="current-password"
+          placeholder="输入你在 GitHub Secrets 设置的口令"
+          required
+        />
+        <label class="checkbox-row">
+          <input id="remember-passphrase" type="checkbox" checked />
+          <span>在此设备记住口令（仅存浏览器本地）</span>
+        </label>
+        <p id="unlock-error" class="error-inline" role="alert" hidden></p>
+        <button id="unlock-submit" type="submit" class="btn btn-primary btn-full">解锁并解密额度数据</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- Main Application Shell -->
+  <div id="app-shell" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand-group">
+          <svg class="brand-icon" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="28" height="28" rx="8" stroke="currentColor" stroke-width="2" />
+            <path d="M8 18h4l2.5-7 3.5 12 2.5-5H24" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <div class="brand-copy">
+            <div class="brand-title-row">
+              <h1>Quota Pulse</h1>
+              <span id="demo-badge" class="tag tag-demo" hidden>示例预览</span>
+              <span id="enc-badge" class="tag tag-secure" hidden>加密保护</span>
+            </div>
+            <p class="brand-sub" id="sync-meta">正在加载最新云端同步数据…</p>
+          </div>
+        </div>
+
+        <nav class="topbar-actions" aria-label="顶部操作">
+          <button id="btn-reload-data" class="icon-btn" type="button" title="重新拉取最新数据" aria-label="重新拉取最新数据">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M16.5 10a6.5 6.5 0 1 1-1.6-4.27M16.5 3.5v3.25h-3.25" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span class="btn-label">拉取</span>
+          </button>
+
+          <button id="btn-open-drawer" class="icon-btn icon-btn-accent" type="button" title="云端触发与 QQ 推送控制" aria-label="云端触发与 QQ 推送控制">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M10 3.5a5 5 0 0 1 5 5v2.7l1.3 2.1a.6.6 0 0 1-.51.92H4.21a.6.6 0 0 1-.51-.92L5 11.2V8.5a5 5 0 0 1 5-5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" />
+              <path d="M8.2 16.2a2 2 0 0 0 3.6 0" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+            <span class="btn-label">推送与控制</span>
+          </button>
+
+          <button id="btn-theme-toggle" class="icon-btn" type="button" title="切换深浅色主题" aria-label="切换深浅色主题">
+            <svg id="theme-icon-sun" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="10" cy="10" r="3.5" stroke="currentColor" stroke-width="1.6" />
+              <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+            <svg id="theme-icon-moon" viewBox="0 0 20 20" fill="none" aria-hidden="true" hidden>
+              <path d="M16.2 12.6A6.5 6.5 0 0 1 7.4 3.8a6.5 6.5 0 1 0 8.8 8.8Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" />
+            </svg>
+          </button>
+
+          <button id="btn-lock" class="icon-btn" type="button" title="锁定并清除本地口令" aria-label="锁定并清除本地口令" hidden>
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <rect x="4" y="9" width="12" height="8" rx="2" stroke="currentColor" stroke-width="1.6" />
+              <path d="M7 9V6.5a3 3 0 0 1 6 0V9" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
+            </svg>
+          </button>
+        </nav>
+      </div>
+    </header>
+
+    <main class="main-container">
+      <!-- Demo Notice Banner (only visible before real secrets are configured) -->
+      <aside id="demo-banner" class="notice-banner" hidden>
+        <div class="notice-banner-text">
+          <strong>当前展示实时示例数据</strong>
+          <span>你尚未在 GitHub Secrets 中配置采集凭证。点击右侧「推送与控制」查看 Secrets 清单，填好后 GitHub Actions 将每 15 分钟自动更新真实额度并推送到 QQ。</span>
+        </div>
+        <button id="btn-open-setup" class="btn btn-secondary btn-sm" type="button">查看配置清单</button>
+      </aside>
+
+      <!-- Hero Telemetry Overview Strip -->
+      <section class="hero-strip" aria-label="实时刷新雷达">
+        <div class="spotlight-card">
+          <div class="spotlight-eyebrow">
+            <span>下一波额度刷新倒计时</span>
+            <span id="spotlight-provider" class="spotlight-provider">--</span>
+          </div>
+          <div class="spotlight-clock-row">
+            <div id="spotlight-countdown" class="spotlight-clock tabular">--:--:--</div>
+            <div class="spotlight-meta">
+              <div id="spotlight-window" class="spotlight-window">正在计算刷新距离…</div>
+              <div id="spotlight-exact-time" class="spotlight-exact muted-text">--</div>
+            </div>
+          </div>
+          <div class="spotlight-progress-track" aria-hidden="true">
+            <div id="spotlight-progress-fill" class="spotlight-progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+
+        <div class="kpi-stack">
+          <div class="kpi-tile">
+            <div class="kpi-label">当前最紧缺窗口</div>
+            <div class="kpi-value-row">
+              <span id="kpi-lowest-val" class="kpi-value tabular">--%</span>
+              <span id="kpi-lowest-status" class="status-pill status-neutral">检测中</span>
+            </div>
+            <div id="kpi-lowest-sub" class="kpi-sub muted-text">--</div>
+          </div>
+
+          <div class="kpi-tile">
+            <div class="kpi-label">QQ 推送状态</div>
+            <div class="kpi-value-row">
+              <span id="kpi-qq-val" class="kpi-value kpi-value-sm">--</span>
+              <span id="kpi-qq-status" class="status-pill status-neutral">未配置</span>
+            </div>
+            <div id="kpi-qq-sub" class="kpi-sub muted-text">--</div>
+          </div>
+
+          <div class="kpi-tile">
+            <div class="kpi-label">云端采集状态</div>
+            <div class="kpi-value-row">
+              <span id="kpi-health-val" class="kpi-value tabular">- / -</span>
+              <span id="kpi-tz-badge" class="tz-chip tabular">UTC+8</span>
+            </div>
+            <div id="kpi-health-sub" class="kpi-sub muted-text">每 15 分钟自动轮询</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section Controls -->
+      <section class="providers-section" aria-label="各 Agent 额度详情">
+        <div class="section-header">
+          <div>
+            <h2>Agent 剩余额度与刷新距离</h2>
+            <p class="section-sub">页面倒计时每秒本地精确更新，进度条竖线标示当前时间窗消耗基准线</p>
+          </div>
+          <div class="filter-tabs" role="tablist" aria-label="按类型筛选">
+            <button class="filter-tab is-active" data-filter="all" type="button" role="tab" aria-selected="true">全部 (4)</button>
+            <button class="filter-tab" data-filter="coding-agent" type="button" role="tab" aria-selected="false">编码 Agent</button>
+            <button class="filter-tab" data-filter="web-agent" type="button" role="tab" aria-selected="false">网页端</button>
+            <button class="filter-tab" data-filter="developer-api" type="button" role="tab" aria-selected="false">API</button>
+          </div>
+        </div>
+
+        <div id="providers-grid" class="providers-grid">
+          <!-- Populated dynamically by app.js -->
+        </div>
+      </section>
+
+      <!-- History Burn-down Trend Chart -->
+      <section class="history-section" aria-label="历史剩余额度趋势">
+        <div class="section-header">
+          <div>
+            <h2>主窗口剩余额度趋势</h2>
+            <p class="section-sub">追踪每次消耗与周期刷新脉冲（虚线为 20% 低额度 QQ 预警阈值）</p>
+          </div>
+          <div class="chart-controls">
+            <div class="range-switch" role="group" aria-label="时间范围">
+              <button class="range-btn is-active" data-range="24h" type="button">24 小时</button>
+              <button class="range-btn" data-range="7d" type="button">7 天</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="chart-card">
+          <div id="chart-legend" class="chart-legend" aria-label="图例筛选"></div>
+          <div id="chart-stage" class="chart-stage">
+            <div class="chart-empty muted-text">正在绘制趋势图…</div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <span>Quota Pulse · Personal Agent Telemetry</span>
+        <span class="footer-sep">·</span>
+        <span id="footer-build-info">纯静态零密钥架构 · 数据由 GitHub Actions 定时同步</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Slide-Over Drawer: Cloud Trigger, QQ Test Push, Antigravity Sync, Secrets Guide -->
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="control-drawer" class="drawer" hidden aria-label="推送与控制中心">
+    <div class="drawer-header">
+      <div>
+        <h2>推送与云端控制中心</h2>
+        <p class="muted-text">手动触发 GitHub Actions 采集、测试 QQ 推送或查看配置</p>
+      </div>
+      <button id="btn-close-drawer" class="icon-btn" type="button" aria-label="关闭抽屉">
+        <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+        </svg>
+      </button>
+    </div>
+
+    <div class="drawer-tabs" role="tablist">
+      <button class="drawer-tab is-active" data-drawer-tab="actions" type="button" role="tab">云端触发 & QQ 测试</button>
+      <button class="drawer-tab" data-drawer-tab="secrets" type="button" role="tab">Secrets 清单</button>
+      <button class="drawer-tab" data-drawer-tab="antigravity" type="button" role="tab">Antigravity 同步</button>
+    </div>
+
+    <div class="drawer-body">
+      <!-- Tab 1: Remote GitHub Actions Trigger -->
+      <div id="drawer-panel-actions" class="drawer-panel">
+        <div class="drawer-block">
+          <h3>一键触发云端轮询与 QQ 推送</h3>
+          <p class="muted-text">
+            填写具备本仓库 <code>Actions: Read and write</code> 权限的 GitHub Fine-Grained PAT（仅保存在当前浏览器 <code>localStorage</code>，不会上传至任何第三方服务器），即可在手机上随时远程触发采集或测试 QQ 推送。
+          </p>
+          <div class="form-stack">
+            <div>
+              <label class="field-label" for="gh-repo-input">GitHub 仓库 (owner/repo)</label>
+              <input id="gh-repo-input" class="text-input mono" type="text" placeholder="sharkbeemaker/Quota-Dashboard" />
+            </div>
+            <div>
+              <label class="field-label" for="gh-pat-input">GitHub PAT（可选，本地保存）</label>
+              <input id="gh-pat-input" class="text-input mono" type="password" placeholder="github_pat_..." autocomplete="off" />
+            </div>
+            <div class="btn-row">
+              <button id="btn-save-gh" class="btn btn-secondary" type="button">保存配置</button>
+              <button id="btn-clear-gh" class="btn btn-ghost" type="button">清除 Token</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="drawer-block">
+          <h3>远程动作</h3>
+          <div class="action-cards">
+            <button id="btn-trigger-collect" class="action-trigger-btn" type="button">
+              <span class="action-trigger-title">立即采集最新额度</span>
+              <span class="action-trigger-desc">触发 poll-quota.yml 刷新网页数据，有阈值事件时推送 QQ</span>
+            </button>
+            <button id="btn-trigger-qq-digest" class="action-trigger-btn" type="button">
+              <span class="action-trigger-title">推送当前额度汇总到 QQ</span>
+              <span class="action-trigger-desc">立即通过已配置的 OneBot / Qmsg 发送全量剩余与刷新距离</span>
+            </button>
+            <button id="btn-trigger-qq-test" class="action-trigger-btn" type="button">
+              <span class="action-trigger-title">发送 QQ 通道测试消息</span>
+              <span class="action-trigger-desc">验证 OneBot / NapCat 或 Qmsg 酱连通性与消息格式</span>
+            </button>
+          </div>
+          <div id="dispatch-feedback" class="feedback-box" hidden></div>
+        </div>
+
+        <div class="drawer-block">
+          <h3>最近一次 QQ 推送记录</h3>
+          <div id="drawer-qq-log" class="log-panel muted-text">暂无记录</div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Secrets Checklist -->
+      <div id="drawer-panel-secrets" class="drawer-panel" hidden>
+        <div class="drawer-block">
+          <h3>GitHub Actions Secrets 配置清单</h3>
+          <p class="muted-text">在仓库 <code>Settings → Secrets and variables → Actions</code> 中添加以下密钥，不需要的项可留空。</p>
+          <div id="secrets-checklist" class="secrets-list"></div>
+        </div>
+      </div>
+
+      <!-- Tab 3: Antigravity Official CLI Sync -->
+      <div id="drawer-panel-antigravity" class="drawer-panel" hidden>
+        <div class="drawer-block">
+          <h3>Google Antigravity 额度同步说明</h3>
+          <p class="muted-text">
+            Google Antigravity 个人账号登录依赖本机系统钥匙串，且官方条款限制第三方提取 OAuth 凭证；唯一受官方支持的脚本接口是 <code>agy usage --json</code>。
+          </p>
+          <p class="muted-text" style="margin-top: 8px;">
+            你可以在电脑上运行下面这行命令（或配到定时任务 / <code>agy</code> statusLine 钩子中），自动把脱敏后的额度 JSON 推送到本仓库的 GitHub Actions，并和其他 3 个云端轮询源合并展示与 QQ 提醒：
+          </p>
+          <pre id="agy-sync-snippet" class="code-snippet"><code>agy usage --json | jq -c '{event_type:"antigravity-snapshot",client_payload:{snapshot:.}}' | \
+  curl -fsSL -X POST \
+    -H "Accept: application/vnd.github+json" \
+    -H "Authorization: Bearer $GH_PAT" \
+    https://api.github.com/repos/sharkbeemaker/Quota-Dashboard/dispatches \
+    -d @-</code></pre>
+          <button id="btn-copy-agy-cmd" class="btn btn-secondary btn-sm" type="button">复制同步命令</button>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Toast feedback -->
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
