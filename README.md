@@ -59,19 +59,19 @@
 
 #### ④ Google Antigravity
 
-Google Antigravity 个人账号登录依赖本机钥匙串，官方仅开放 `agy usage --json` 脚本接口。提供两种接入方式：
+Google Antigravity 个人账号登录依赖本机钥匙串，官方仅开放 `agy usage --json` 脚本接口。**只需在每台常用电脑上运行一次安装脚本，之后就会在后台静默自动同步，不需要每次手动敲命令**：
 
-1. **一行命令 / 定时任务同步到云端（推荐）**：在安装了 `agy`（v1.5.22+）的电脑上执行（需 `GH_PAT` 具本仓库 `Contents: Write` 权限）：
+1. **一次性安装后台自动同步（Windows / macOS / Linux 通用，推荐）**：
+   先准备一个具备本仓库 `Contents: Read and write` 权限的 GitHub Fine-Grained PAT，然后在电脑上运行一次（零依赖，只需 Node.js 20+）：
    ```bash
-   agy usage --json | jq -c '{event_type:"antigravity-snapshot",client_payload:{snapshot:.}}' | \
-     curl -fsSL -X POST \
-       -H "Accept: application/vnd.github+json" \
-       -H "Authorization: Bearer $GH_PAT" \
-       https://api.github.com/repos/sharkbeemaker/Quota-Dashboard/dispatches \
-       -d @-
+   node scripts/local/install-antigravity-sync.mjs --pat 你的GitHub_PAT
    ```
-   推送后工作流会立即合并并缓存最新快照，后续 15 分钟云端轮询也会持续保留 Antigravity 的实时刷新倒计时，并在额度达到阈值或即将刷新时一并推送 QQ。
-2. **手动粘贴更新**：在 GitHub Actions → `Poll AI Quotas & Deploy Pages` → `Run workflow` 中直接粘贴 `agy usage --json` 输出。
+   - **Windows**：自动注册隐藏窗口的计划任务（`QuotaPulseAntigravitySync`，每 15 分钟无黑框后台同步）。
+   - **macOS**：自动注册 `LaunchAgent`（开机自启，每 15 分钟后台同步）。
+   - **Linux**：自动写入 `crontab` 定时任务。
+   - **智能防浪费**：脚本内置 SHA-256 变更检测——如果额度没变就不触发 Actions（每 6 小时仅做一次心跳保活）；安装时脚本会把独立副本拷入 `~/.quota-pulse/`，以后即使移动或删除本地仓库目录也照常生效。换新电脑时同样只跑一次即可。
+   - **卸载定时任务**：`node scripts/local/install-antigravity-sync.mjs --uninstall`
+2. **手动单次上报 / 粘贴更新**：随时运行 `node scripts/local/sync-antigravity.mjs --force`，或在 GitHub Actions → `Poll AI Quotas & Deploy Pages` → `Run workflow` 中粘贴 `agy usage --json` 输出。
 3. **自托管 Runner 直采**：如果你使用自己的电脑/服务器作为 GitHub Self-Hosted Runner 并已执行 `agy login`，可在 Variables 中设置 `ANTIGRAVITY_CLI_ENABLED=true`。
 
 ---

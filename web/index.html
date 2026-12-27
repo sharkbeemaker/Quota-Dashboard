@@ -314,20 +314,15 @@
       <!-- Tab 3: Antigravity Official CLI Sync -->
       <div id="drawer-panel-antigravity" class="drawer-panel" hidden>
         <div class="drawer-block">
-          <h3>Google Antigravity 额度同步说明</h3>
+          <h3>Google Antigravity 一次性自动同步配置</h3>
           <p class="muted-text">
-            Google Antigravity 个人账号登录依赖本机系统钥匙串，且官方条款限制第三方提取 OAuth 凭证；唯一受官方支持的脚本接口是 <code>agy usage --json</code>。
+            Google Antigravity 个人账号登录依赖本机系统钥匙串，官方仅开放 <code>agy usage --json</code> 接口。在你的 Windows / macOS / Linux 电脑上<strong>只需运行一次</strong>下方安装命令，就会自动注册后台定时同步（带变更检测，额度未变时不触发云端运行），以后无需再手动执行：
           </p>
-          <p class="muted-text" style="margin-top: 8px;">
-            你可以在电脑上运行下面这行命令（或配到定时任务 / <code>agy</code> statusLine 钩子中），自动把脱敏后的额度 JSON 推送到本仓库的 GitHub Actions，并和其他 3 个云端轮询源合并展示与 QQ 提醒：
+          <pre id="agy-sync-snippet" class="code-snippet"><code>node scripts/local/install-antigravity-sync.mjs --pat 你的GH_PAT --repo sharkbeemaker/Quota-Dashboard</code></pre>
+          <button id="btn-copy-agy-cmd" class="btn btn-secondary btn-sm" type="button">复制一次性安装命令</button>
+          <p class="muted-text" style="margin-top: 12px;">
+            提示：PAT 只需授予本仓库 <code>Contents: Read and write</code> 权限。如换到另一台电脑使用 Antigravity，在新电脑上同样运行一次即可；卸载请加 <code>--uninstall</code>。
           </p>
-          <pre id="agy-sync-snippet" class="code-snippet"><code>agy usage --json | jq -c '{event_type:"antigravity-snapshot",client_payload:{snapshot:.}}' | \
-  curl -fsSL -X POST \
-    -H "Accept: application/vnd.github+json" \
-    -H "Authorization: Bearer $GH_PAT" \
-    https://api.github.com/repos/sharkbeemaker/Quota-Dashboard/dispatches \
-    -d @-</code></pre>
-          <button id="btn-copy-agy-cmd" class="btn btn-secondary btn-sm" type="button">复制同步命令</button>
         </div>
       </div>
     </div>

@@ -183,3 +183,27 @@ test("QQ Notifier: formats OneBot with link and strips URLs for Qmsg anti-spam",
   assert.equal(sentRequests[0].auth, "Bearer secret_tok");
   assert.ok(sentRequests[1].url.includes("/send/qmsg_fake_key"));
 });
+
+test("Local Antigravity sync: skips unchanged snapshots and dispatches on change or 6h heartbeat", async () => {
+  const { shouldDispatchSnapshot } = await import("../scripts/local/sync-antigravity.mjs");
+  const snapA = { status: "SUCCESS", command: { name: "usage", data: { groups: [{ remaining: 0.8 }] } } };
+  const snapB = { status: "SUCCESS", command: { name: "usage", data: { groups: [{ remaining: 0.65 }] } } };
+
+  const first = shouldDispatchSnapshot(snapA, null, { nowMs: 1_000_000 });
+  assert.equal(first.dispatch, true);
+  assert.equal(first.reason, "initial");
+
+  const cache = { hash: first.hash, sentAtMs: 1_000_000 };
+  const sameSoon = shouldDispatchSnapshot(snapA, cache, { nowMs: 1_000_000 + 15 * 60000 });
+  assert.equal(sameSoon.dispatch, false);
+  assert.equal(sameSoon.reason, "unchanged");
+
+  const changed = shouldDispatchSnapshot(snapB, cache, { nowMs: 1_000_000 + 15 * 60000 });
+  assert.equal(changed.dispatch, true);
+  assert.equal(changed.reason, "changed");
+
+  const heartbeat = shouldDispatchSnapshot(snapA, cache, { nowMs: 1_000_000 + 6 * 3600000 });
+  assert.equal(heartbeat.dispatch, true);
+  assert.equal(heartbeat.reason, "heartbeat");
+});
+
