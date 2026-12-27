@@ -70,37 +70,53 @@ export function shouldDispatchSnapshot(snapshot, lastCache, { force = false, now
   return { dispatch: false, reason: "unchanged", hash };
 }
 
-async function runAgyUsage(agyBin) {
-  const bin = agyBin || (process.platform === "win32" ? "agy.cmd" : "agy");
-  try {
-    const { stdout } = await execFileAsync(bin, ["usage", "--json"], {
-      timeout: 45000,
-      maxBuffer: 1024 * 1024,
-      windowsHide: true,
-      env: {
-        ...process.env,
-        AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-        BROWSER: "false",
-      },
-    });
-    return JSON.parse(stdout);
-  } catch (err) {
-    if (process.platform === "win32" && bin === "agy.cmd" && err.code === "ENOENT") {
-      // Fallback to `agy.exe` / `agy` on Windows
-      const { stdout } = await execFileAsync("agy", ["usage", "--json"], {
-        timeout: 45000,
-        maxBuffer: 1024 * 1024,
-        windowsHide: true,
-        env: {
-          ...process.env,
-          AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-          BROWSER: "false",
-        },
-      });
-      return JSON.parse(stdout);
+export function buildAgyInvocation(agyBin, platform = process.platform, comSpec = process.env.ComSpec) {
+  const bin = (agyBin || "agy").trim();
+  if (platform === "win32") {
+    // Direct .exe execution does not require cmd.exe; .cmd/.bat/bare command names must go through ComSpec
+    // to avoid Node.js CVE-2024-27980 `spawn EINVAL` on Windows.
+    if (/\.exe$/i.test(bin)) {
+      return { file: bin, args: ["usage", "--json"] };
     }
-    throw err;
+    return {
+      file: comSpec || "cmd.exe",
+      args: ["/d", "/c", bin, "usage", "--json"],
+    };
   }
+  return { file: bin, args: ["usage", "--json"] };
+}
+
+export function parseAgyStdout(stdout) {
+  const cleaned = String(stdout || "").replace(/^\uFEFF/, "").trim();
+  if (!cleaned) {
+    throw new Error("agy usage --json 返回空输出");
+  }
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    // Fallback: extract JSON object if CLI printed a leading notice line
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1));
+    }
+    throw new Error(`agy usage --json 输出非合法 JSON: ${cleaned.slice(0, 120)}`);
+  }
+}
+
+async function runAgyUsage(agyBin) {
+  const { file, args } = buildAgyInvocation(agyBin);
+  const { stdout } = await execFileAsync(file, args, {
+    timeout: 45000,
+    maxBuffer: 1024 * 1024,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+      BROWSER: "false",
+    },
+  });
+  return parseAgyStdout(stdout);
 }
 
 export async function dispatchAntigravitySnapshot({ repo, pat, snapshot, fetchImpl = fetch }) {

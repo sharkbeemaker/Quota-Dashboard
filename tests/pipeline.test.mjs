@@ -207,3 +207,23 @@ test("Local Antigravity sync: skips unchanged snapshots and dispatches on change
   assert.equal(heartbeat.reason, "heartbeat");
 });
 
+test("Local Antigravity sync: Windows invocation uses cmd.exe /d /c to avoid spawn EINVAL and parses BOM stdout", async () => {
+  const { buildAgyInvocation, parseAgyStdout } = await import("../scripts/local/sync-antigravity.mjs");
+
+  const winDefault = buildAgyInvocation("", "win32", "C:\\Windows\\System32\\cmd.exe");
+  assert.equal(winDefault.file, "C:\\Windows\\System32\\cmd.exe");
+  assert.deepEqual(winDefault.args, ["/d", "/c", "agy", "usage", "--json"]);
+
+  const winExe = buildAgyInvocation("C:\\Program Files\\Antigravity\\agy.exe", "win32");
+  assert.equal(winExe.file, "C:\\Program Files\\Antigravity\\agy.exe");
+  assert.deepEqual(winExe.args, ["usage", "--json"]);
+
+  const linuxDefault = buildAgyInvocation("", "linux");
+  assert.equal(linuxDefault.file, "agy");
+  assert.deepEqual(linuxDefault.args, ["usage", "--json"]);
+
+  const parsed = parseAgyStdout("\uFEFFWarning: check update\n{\"status\":\"SUCCESS\",\"groups\":[]}\n");
+  assert.equal(parsed.status, "SUCCESS");
+});
+
+

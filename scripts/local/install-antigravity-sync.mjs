@@ -176,7 +176,19 @@ function main() {
     return;
   }
 
-  const pat = (args.pat || process.env.GH_PAT || "").trim();
+  let existingCfg = {};
+  try {
+    if (fs.existsSync(CONFIG_FILE)) {
+      existingCfg = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8")) || {};
+    }
+  } catch {
+    existingCfg = {};
+  }
+
+  const pat = (args.pat || process.env.GH_PAT || existingCfg.pat || "").trim();
+  const repo = (args.repo !== "sharkbeemaker/Quota-Dashboard" ? args.repo : existingCfg.repo || args.repo).trim();
+  const agyPath = (args.agyPath || existingCfg.agyPath || "").trim();
+
   if (!pat) {
     console.error("用法：node scripts/local/install-antigravity-sync.mjs --pat <你的GitHub_PAT> [--repo sharkbeemaker/Quota-Dashboard]");
     console.error("说明：PAT 需要具备本仓库 Contents: Read and write 权限。只需执行一次即可自动注册开机定时同步。");
@@ -190,9 +202,9 @@ function main() {
     CONFIG_FILE,
     JSON.stringify(
       {
-        repo: args.repo,
+        repo,
         pat,
-        ...(args.agyPath ? { agyPath: args.agyPath } : {}),
+        ...(agyPath ? { agyPath } : {}),
       },
       null,
       2,
