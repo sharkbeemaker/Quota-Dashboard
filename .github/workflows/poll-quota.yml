@@ -111,6 +111,7 @@ jobs:
           QQ_QMSG_QQ: ${{ secrets.QQ_QMSG_QQ }}
           QQ_QMSG_MODE: ${{ vars.QQ_QMSG_MODE }}
           QQ_QMSG_BASE_URL: ${{ vars.QQ_QMSG_BASE_URL }}
+          QQ_QMSG_ALLOW_URL: ${{ vars.QQ_QMSG_ALLOW_URL }}
           NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
 
           # Alert tuning & dashboard metadata (daily 17:00 Asia/Shanghai digest; quiet 15-min web refresh)

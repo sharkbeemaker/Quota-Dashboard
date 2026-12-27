@@ -141,9 +141,11 @@ test("QQ Notifier: formats OneBot with link and strips URLs for Qmsg anti-spam",
     now: new Date("2026-12-27T13:00:00Z"),
     forQmsg: false,
   });
-  assert.ok(onebotText.includes("https://sharkbeemaker.github.io/Quota-Dashboard/"));
+  assert.ok(!onebotText.includes("┏━━"));
+  assert.ok(!onebotText.includes("📌"));
+  assert.ok(!onebotText.includes("┗━━"));
+  assert.ok(onebotText.includes("🌐 网页查看：https://sharkbeemaker.github.io/Quota-Dashboard/"));
   assert.ok(onebotText.includes("█████░░░░░ 48%"));
-  assert.ok(onebotText.includes("┏━━"));
 
   const qmsgText = formatQqNotificationMessage({
     snapshot,
@@ -153,7 +155,18 @@ test("QQ Notifier: formats OneBot with link and strips URLs for Qmsg anti-spam",
     forQmsg: true,
   });
   assert.ok(!qmsgText.includes("https://"));
+  assert.ok(qmsgText.includes("sharkbeemaker . github . io/Quota-Dashboard/"));
   assert.ok(qmsgText.includes("█████░░░░░ 48%"));
+
+  const qmsgRawUrlText = formatQqNotificationMessage({
+    snapshot,
+    events,
+    dashboardUrl: "https://sharkbeemaker.github.io/Quota-Dashboard/",
+    now: new Date("2026-12-27T13:00:00Z"),
+    forQmsg: true,
+    allowUrlForQmsg: true,
+  });
+  assert.ok(qmsgRawUrlText.includes("🌐 网页查看：https://sharkbeemaker.github.io/Quota-Dashboard/"));
   assert.equal(sanitizeForQmsg("visit https://example.com at 1.2.3.4:8080"), "visit [面板链接已省略] at [地址已省略]");
 
   // Daily 17:00 Asia/Shanghai digest fires once at 17:00 and stays quiet on 15-min polls when NOTIFY_THRESHOLD_ALERTS=false
@@ -271,6 +284,74 @@ test("Local Antigravity sync: Windows invocation uses cmd.exe /d /c to avoid spa
   });
   assert.equal(found, expectedPath);
 });
+
+test("QQ Auto-Reply Bot: matches '查'/'查询' keywords, enforces allowlist, and replies with quota card + URL", async () => {
+  const { matchQuotaCommand, handleOneBotEvent } = await import("../scripts/qq-bot/server.mjs");
+
+  assert.deepEqual(
+    matchQuotaCommand({ post_type: "message", message_type: "private", user_id: 10001, raw_message: "查" }, { allowUsers: ["10001"] }),
+    { matched: true, action: "query" },
+  );
+  assert.deepEqual(
+    matchQuotaCommand({ post_type: "message", message_type: "private", user_id: 10001, raw_message: "帮我查询额度" }, { allowUsers: ["10001"] }),
+    { matched: true, action: "query" },
+  );
+  assert.deepEqual(
+    matchQuotaCommand({ post_type: "message", message_type: "private", user_id: 99999, raw_message: "查" }, { allowUsers: ["10001"] }),
+    { matched: false },
+  );
+  assert.deepEqual(
+    matchQuotaCommand({ post_type: "message", message_type: "private", user_id: 10001, raw_message: "刷新" }, { allowUsers: ["10001"] }),
+    { matched: true, action: "refresh" },
+  );
+
+  const mockSnapshot = {
+    generatedAt: "2026-12-27T14:00:00Z",
+    providers: [
+      {
+        id: "codex",
+        name: "OpenAI Codex",
+        plan: "Plus",
+        status: "ok",
+        windows: [{ id: "codex-primary", label: "5 小时窗口", remainingPercent: 80, resetsAt: "2026-12-27T18:00:00Z" }],
+      },
+    ],
+  };
+
+  let sentReply = null;
+  const mockFetch = async (url, opts) => {
+    if (url.includes("/data/meta.json")) {
+      return new Response(JSON.stringify({ encrypted: false }), { status: 200 });
+    }
+    if (url.includes("/data/quota.json")) {
+      return new Response(JSON.stringify(mockSnapshot), { status: 200 });
+    }
+    if (url.includes("/send_private_msg")) {
+      sentReply = JSON.parse(opts.body);
+      return new Response(JSON.stringify({ status: "ok", retcode: 0 }), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const out = await handleOneBotEvent(
+    { post_type: "message", message_type: "private", user_id: 10001, raw_message: "查询" },
+    {
+      env: {
+        QQ_BOT_ALLOW_USERS: "10001",
+        QQ_ONEBOT_URL: "http://127.0.0.1:3000",
+        DASHBOARD_PUBLIC_URL: "https://sharkbeemaker.github.io/Quota-Dashboard/",
+      },
+      fetchImpl: mockFetch,
+      now: new Date("2026-12-27T14:00:00Z"),
+    },
+  );
+
+  assert.equal(out.handled, true);
+  assert.equal(sentReply.user_id, 10001);
+  assert.ok(sentReply.message.includes("████████░░ 80%"));
+  assert.ok(sentReply.message.includes("🌐 网页查看：https://sharkbeemaker.github.io/Quota-Dashboard/"));
+});
+
 
 
 

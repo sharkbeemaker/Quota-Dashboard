@@ -86,7 +86,7 @@ Google Antigravity 个人账号登录依赖本机钥匙串，官方仅开放 `ag
    - `QQ_QMSG_QQ`：（可选）指定接收消息的 QQ 号
 3. （可选 Variable）`QQ_QMSG_MODE`：`send`（私聊，默认）或 `group`（群推送）。
 
-#### 方案 B：OneBot v11 / NapCat / Lagrange（自建机器人，支持完整链接与群推送）
+#### 方案 B：OneBot v11 / NapCat / Lagrange（支持发完整链接 + 关键词「查/查询」自动回复）
 
 | Secret 名称 | 说明 |
 | --- | --- |
@@ -95,15 +95,27 @@ Google Antigravity 个人账号登录依赖本机钥匙串，官方仅开放 `ag
 | `QQ_ONEBOT_USER_ID` | 接收私聊推送的 QQ 号 |
 | `QQ_ONEBOT_GROUP_ID` | （可选）接收群聊推送的 QQ 群号 |
 
+**开启手机 QQ 发送「查」「查询」「额度」自动回复**：
+在部署了 NapCat / OneBot 的电脑或服务器上启动仓库内置的零依赖监听服务（[scripts/qq-bot/server.mjs](scripts/qq-bot/server.mjs)）：
+```bash
+QQ_BOT_ALLOW_USERS=你的QQ号 \
+QQ_ONEBOT_URL=http://127.0.0.1:3000 \
+DASHBOARD_PUBLIC_URL=https://sharkbeemaker.github.io/Quota-Dashboard/ \
+npm run bot
+```
+然后在 NapCat 控制台新建一个 **HTTP 客户端（上报）**，把上报地址填为 `http://127.0.0.1:8787/onebot` 即可。手机 QQ 给机器人发「查」「查询」「额度」会秒回进度条卡片 + 网页链接；发「刷新」（配置 `QQ_BOT_GH_PAT` 后）可立刻触发云端重新采集。
+
 #### 推送规则自定义（Settings → Variables）
 
 | Variable 名称 | 默认值 | 说明 |
 | --- | --- | --- |
-| `NOTIFY_LOW_THRESHOLD` | `20` | 任意窗口剩余 ≤ 该百分比时推送低额度预警（每个刷新周期仅提醒一次） |
-| `NOTIFY_CRITICAL_THRESHOLD` | `5` | 任意窗口剩余 ≤ 该百分比时推送告急提醒 |
-| `NOTIFY_RESET_SOON_MINUTES` | `30` | 已消耗窗口距离刷新 ≤ 该分钟数时推送「即将刷新」提醒 |
-| `NOTIFY_DIGEST_HOURS` | 空 | 定时全量汇总播报小时列表（如 `9,21` 表示早 9 点与晚 9 点推送） |
-| `NOTIFY_TIMEZONE` | `Asia/Shanghai` | QQ 通知消息中的时间显示时区 |
+| `NOTIFY_DIGEST_HOURS` | `17` | 每日定时全量播报小时列表（默认每天 17:00 推送一次，如 `9,17`） |
+| `NOTIFY_THRESHOLD_ALERTS` | `false` | 设为 `true` 可额外开启低额度 / 即将刷新 / 额度恢复实时提醒 |
+| `NOTIFY_LOW_THRESHOLD` | `20` | 开启实时提醒后，剩余 ≤ 该百分比触发预警 |
+| `NOTIFY_CRITICAL_THRESHOLD` | `5` | 开启实时提醒后，剩余 ≤ 该百分比触发告急提醒 |
+| `NOTIFY_RESET_SOON_MINUTES` | `30` | 开启实时提醒后，距刷新 ≤ 该分钟数触发提醒 |
+| `NOTIFY_TIMEZONE` | `Asia/Shanghai` | QQ 通知时间时区 |
+| `QQ_QMSG_ALLOW_URL` | `false` | Qmsg 酱公共机器人禁止含 `https://` 网址（默认转为安全格式防封号）；如使用私有托管机器人可设为 `true` 输出原始链接 |
 
 ---
 

@@ -299,26 +299,27 @@ export function sanitizeForQmsg(text) {
     .replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b/g, "[地址已省略]");
 }
 
+function formatSafeQmsgUrl(url) {
+  return String(url || "")
+    .trim()
+    .replace(/^https?:\/\//i, "")
+    .replace(/\./g, " . ");
+}
+
 export function formatQqNotificationMessage({
   snapshot,
-  events,
+  events = [],
   timeZone = DEFAULT_TIMEZONE,
   dashboardUrl = "",
   now = new Date(),
   forQmsg = false,
+  allowUrlForQmsg = false,
 }) {
-  const headline = events.length === 1 ? events[0].title : `共 ${events.length} 条额度动态`;
-  const syncClock = formatTimeInZone(snapshot.generatedAt || now, timeZone);
+  const lines = [];
 
-  const lines = [
-    `┏━━ 📊 Agent 额度卡片 ━━┓`,
-    `📌 ${headline} · ${syncClock}`,
-  ];
-
-  // Show alert bullets when triggered by threshold / refresh / auth events
-  const alertEvents = events.filter((e) => !["digest", "test"].includes(e.type));
+  // Show alert bullets only when triggered by threshold / refresh / auth events
+  const alertEvents = (events || []).filter((e) => !["digest", "test", "query"].includes(e.type));
   if (alertEvents.length > 0) {
-    lines.push("──────────────────");
     for (const ev of alertEvents) {
       lines.push(`⚡ ${ev.detail}`);
     }
@@ -335,7 +336,7 @@ export function formatQqNotificationMessage({
 
     const badge = statusEmoji(p.status, lowest);
     const shortPlan = p.plan ? ` [${p.plan.replace(/^Google AI /i, "").replace(/^AI Studio /i, "")}]` : "";
-    lines.push("");
+    if (lines.length > 0) lines.push("");
     lines.push(`${badge} ${p.name}${shortPlan}`);
 
     if (p.status !== "ok" && p.status !== "stale") {
@@ -368,14 +369,18 @@ export function formatQqNotificationMessage({
     }
   }
 
-  lines.push("");
-  lines.push(`┗━━ 15分钟自动同步 ━━┛`);
-  if (dashboardUrl && !forQmsg) {
-    lines.push(`🔗 ${dashboardUrl}`);
+  const cleanUrl = String(dashboardUrl || "").trim();
+  if (cleanUrl) {
+    lines.push("");
+    if (forQmsg && !allowUrlForQmsg) {
+      lines.push(`🌐 网页查看：${formatSafeQmsgUrl(cleanUrl)}`);
+    } else {
+      lines.push(`🌐 网页查看：${cleanUrl}`);
+    }
   }
 
   const rawText = lines.join("\n");
-  return forQmsg ? sanitizeForQmsg(rawText) : rawText;
+  return forQmsg && !allowUrlForQmsg ? sanitizeForQmsg(rawText) : rawText;
 }
 
 async function sendOneBot({ url, token, userId, groupId, message, fetchImpl = fetch }) {
@@ -501,6 +506,7 @@ export async function dispatchNotifications({
   }
 
   const dashboardUrl = (env.DASHBOARD_PUBLIC_URL || "").trim();
+  const allowUrlForQmsg = String(env.QQ_QMSG_ALLOW_URL || "").trim().toLowerCase() === "true";
   const fullMsg = formatQqNotificationMessage({
     snapshot,
     events,
@@ -516,6 +522,7 @@ export async function dispatchNotifications({
     dashboardUrl,
     now,
     forQmsg: true,
+    allowUrlForQmsg,
   });
 
   const deliveryResults = [];

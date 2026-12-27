@@ -8,6 +8,7 @@
     "collect": "node scripts/collect.mjs",
     "build:site": "node scripts/build-site.mjs",
     "dev": "node scripts/dev-server.mjs",
+    "bot": "node scripts/qq-bot/server.mjs",
     "test": "node --test tests/*.test.mjs"
   },
   "engines": {
