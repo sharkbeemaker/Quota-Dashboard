@@ -142,7 +142,8 @@ test("QQ Notifier: formats OneBot with link and strips URLs for Qmsg anti-spam",
     forQmsg: false,
   });
   assert.ok(onebotText.includes("https://sharkbeemaker.github.io/Quota-Dashboard/"));
-  assert.ok(onebotText.includes("剩余 48%"));
+  assert.ok(onebotText.includes("█████░░░░░ 48%"));
+  assert.ok(onebotText.includes("┏━━"));
 
   const qmsgText = formatQqNotificationMessage({
     snapshot,
@@ -152,7 +153,42 @@ test("QQ Notifier: formats OneBot with link and strips URLs for Qmsg anti-spam",
     forQmsg: true,
   });
   assert.ok(!qmsgText.includes("https://"));
+  assert.ok(qmsgText.includes("█████░░░░░ 48%"));
   assert.equal(sanitizeForQmsg("visit https://example.com at 1.2.3.4:8080"), "visit [面板链接已省略] at [地址已省略]");
+
+  // Daily 17:00 Asia/Shanghai digest fires once at 17:00 and stays quiet on 15-min polls when NOTIFY_THRESHOLD_ALERTS=false
+  const envDaily17 = {
+    NOTIFY_THRESHOLD_ALERTS: "false",
+    NOTIFY_DIGEST_HOURS: "17",
+    NOTIFY_TIMEZONE: "Asia/Shanghai",
+  };
+  // 2026-12-27T08:45:00Z = 16:45 CST -> quiet
+  const at1645 = evaluateNotificationEvents({
+    snapshot,
+    state: {},
+    env: envDaily17,
+    now: new Date("2026-12-27T08:45:00Z"),
+  });
+  assert.equal(at1645.events.length, 0);
+
+  // 2026-12-27T09:00:00Z = 17:00 CST -> fires daily digest
+  const at1700 = evaluateNotificationEvents({
+    snapshot,
+    state: at1645.nextState,
+    env: envDaily17,
+    now: new Date("2026-12-27T09:00:00Z"),
+  });
+  assert.equal(at1700.events.length, 1);
+  assert.equal(at1700.events[0].type, "digest");
+
+  // 2026-12-27T09:15:00Z = 17:15 CST -> deduped, does not fire again
+  const at1715 = evaluateNotificationEvents({
+    snapshot,
+    state: at1700.nextState,
+    env: envDaily17,
+    now: new Date("2026-12-27T09:15:00Z"),
+  });
+  assert.equal(at1715.events.length, 0);
 
   // Verify HTTP dispatch to both OneBot and Qmsg
   const sentRequests = [];

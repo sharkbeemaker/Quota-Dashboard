@@ -113,21 +113,20 @@ test("Antigravity: parses official agy usage --json command envelope (snake_case
         plan_name: "Google AI Pro",
         groups: [
           {
-            display_name: "Gemini",
+            display_name: "Gemini Models",
             buckets: [
               {
-                bucket_id: "gemini_5h",
-                display_name: "5-hour",
-                remaining_fraction: 0.34,
-                reset_time: "2026-12-27T18:00:00Z",
-                window: "5h",
-              },
-              {
                 bucketId: "gemini_weekly",
-                displayName: "Weekly",
+                displayName: "Weekly Limit Remaining",
                 remainingFraction: 0.72,
                 resetTime: "2027-01-01T00:00:00Z",
                 window: "weekly",
+              },
+              {
+                bucket_id: "gemini_5h",
+                display_name: "Five Hour Limit Remaining",
+                remaining_fraction: 0.34,
+                reset_time: "2026-12-27T18:00:00Z",
               },
             ],
           },
@@ -139,8 +138,11 @@ test("Antigravity: parses official agy usage --json command envelope (snake_case
   const parsed = parseAntigravityUsagePayload(cliReport);
   assert.equal(parsed.plan, "Google AI Pro");
   assert.equal(parsed.windows.length, 2);
+  // Sorted 5h before weekly, cleaned into concise Chinese labels
+  assert.equal(parsed.windows[0].label, "Gemini · 5 小时窗口");
   assert.equal(parsed.windows[0].remainingPercent, 34);
   assert.equal(parsed.windows[0].windowSeconds, 18000);
+  assert.equal(parsed.windows[1].label, "Gemini · 7 天周额度");
   assert.equal(parsed.windows[1].remainingPercent, 72);
   assert.equal(parsed.windows[1].windowSeconds, 604800);
 });

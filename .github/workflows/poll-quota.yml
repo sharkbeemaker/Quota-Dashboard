@@ -7,13 +7,13 @@ on:
   workflow_dispatch:
     inputs:
       notify_mode:
-        description: "QQ 推送模式 (smart=按阈值智能提醒 / digest=立即汇总 / test=测试连通性)"
+        description: "QQ 推送模式 (digest=立即采集并推送QQ卡片 / smart=静默刷新网页 / test=测试推送)"
         required: false
-        default: "smart"
+        default: "digest"
         type: choice
         options:
-          - smart
           - digest
+          - smart
           - test
       antigravity_json:
         description: "（可选）手动粘贴 agy usage --json 输出以更新 Antigravity 额度"
@@ -77,8 +77,8 @@ jobs:
 
       - name: Collect quotas & evaluate QQ notifications
         env:
-          # Notification mode
-          NOTIFY_MODE: ${{ github.event.inputs.notify_mode || 'smart' }}
+          # Notification mode: manual query defaults to digest (push QQ card); 15-min cron uses smart (daily 17:00 push only)
+          NOTIFY_MODE: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.notify_mode || 'digest') || 'smart' }}
           ROTATED_SECRET_FILE: /tmp/codex-rotated-secret.json
 
           # OpenAI Codex
@@ -113,11 +113,12 @@ jobs:
           QQ_QMSG_BASE_URL: ${{ vars.QQ_QMSG_BASE_URL }}
           NOTIFY_WEBHOOK_URL: ${{ secrets.NOTIFY_WEBHOOK_URL }}
 
-          # Alert tuning & dashboard metadata
+          # Alert tuning & dashboard metadata (daily 17:00 Asia/Shanghai digest; quiet 15-min web refresh)
+          NOTIFY_THRESHOLD_ALERTS: ${{ vars.NOTIFY_THRESHOLD_ALERTS || 'false' }}
           NOTIFY_LOW_THRESHOLD: ${{ vars.NOTIFY_LOW_THRESHOLD }}
           NOTIFY_CRITICAL_THRESHOLD: ${{ vars.NOTIFY_CRITICAL_THRESHOLD }}
           NOTIFY_RESET_SOON_MINUTES: ${{ vars.NOTIFY_RESET_SOON_MINUTES }}
-          NOTIFY_DIGEST_HOURS: ${{ vars.NOTIFY_DIGEST_HOURS }}
+          NOTIFY_DIGEST_HOURS: ${{ vars.NOTIFY_DIGEST_HOURS || '17' }}
           NOTIFY_TIMEZONE: ${{ vars.NOTIFY_TIMEZONE || 'Asia/Shanghai' }}
           DASHBOARD_PUBLIC_URL: ${{ vars.DASHBOARD_PUBLIC_URL || format('https://{0}.github.io/{1}/', github.repository_owner, github.event.repository.name) }}
           POLL_INTERVAL_MINUTES: "15"

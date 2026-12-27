@@ -59,7 +59,11 @@ export function evaluateNotificationEvents({
   const lowThreshold = parseNumberEnv(env.NOTIFY_LOW_THRESHOLD, 20);
   const criticalThreshold = parseNumberEnv(env.NOTIFY_CRITICAL_THRESHOLD, 5);
   const resetSoonMinutes = parseNumberEnv(env.NOTIFY_RESET_SOON_MINUTES, 30);
-  const digestHours = parseHoursEnv(env.NOTIFY_DIGEST_HOURS || "");
+  const thresholdAlertsEnabled =
+    env.NOTIFY_THRESHOLD_ALERTS === undefined
+      ? true
+      : String(env.NOTIFY_THRESHOLD_ALERTS).trim().toLowerCase() !== "false";
+  const digestHours = parseHoursEnv(env.NOTIFY_DIGEST_HOURS ?? "");
 
   const nextState = {
     sentAlerts: { ...(state?.sentAlerts || {}) },
@@ -82,7 +86,7 @@ export function evaluateNotificationEvents({
       type: "test",
       severity: "info",
       title: "手动测试推送",
-      detail: "QQ 推送通道连通性测试成功",
+      detail: "QQ 视觉卡片连通性测试成功",
     });
     return { events, nextState, timeZone };
   }
@@ -91,8 +95,8 @@ export function evaluateNotificationEvents({
     events.push({
       type: "digest",
       severity: "info",
-      title: "手动汇总播报",
-      detail: "当前所有 Agent 剩余额度与刷新倒计时汇总",
+      title: "即时额度查询",
+      detail: "手动触发全量 Agent 额度播报",
     });
     return { events, nextState, timeZone };
   }
@@ -113,23 +117,25 @@ export function evaluateNotificationEvents({
   for (const p of snapshot.providers || []) {
     if (p.status === "unconfigured") continue;
 
-    // Auth expiry alert (6-hour cooldown)
+    // Auth expiry alert (12-hour cooldown)
     if (p.status === "auth_expired") {
       const lastAuthAt = nextState.authAlerts[p.id] || 0;
-      if (nowMs - lastAuthAt > 6 * 3600000) {
+      if (nowMs - lastAuthAt > 12 * 3600000) {
         nextState.authAlerts[p.id] = nowMs;
         events.push({
           type: "auth_expired",
           severity: "critical",
           providerId: p.id,
           title: `${p.name} 凭证已失效`,
-          detail: `${p.name} 鉴权失败，请更新 GitHub Secrets（${p.message || "凭证已过期"}）`,
+          detail: `${p.name} 鉴权失败，请更新 GitHub Secrets`,
         });
       }
       continue;
     } else if (p.status === "ok" && nextState.authAlerts[p.id]) {
       delete nextState.authAlerts[p.id];
     }
+
+    if (!thresholdAlertsEnabled) continue;
 
     for (const w of p.windows || []) {
       if (w.disabled) continue;
@@ -211,7 +217,7 @@ export function evaluateNotificationEvents({
     }
   }
 
-  // 4. Scheduled daily digest check
+  // 4. Scheduled daily digest check (fires once per configured hour in local timezone)
   if (digestHours.length > 0) {
     const currentHour = getHourInZone(now, timeZone);
     const digestKey = `${todayKey}-${currentHour}`;
@@ -220,8 +226,8 @@ export function evaluateNotificationEvents({
       events.push({
         type: "digest",
         severity: "info",
-        title: "定时额度播报",
-        detail: `${String(currentHour).padStart(2, "0")}:00 定时汇总`,
+        title: `每日 ${String(currentHour).padStart(2, "0")}:00 定时播报`,
+        detail: `${String(currentHour).padStart(2, "0")}:00 自动汇总`,
       });
     }
   }
@@ -236,6 +242,52 @@ function statusEmoji(status, lowestRem) {
   if (lowestRem != null && lowestRem <= 15) return "🔴";
   if (lowestRem != null && lowestRem <= 35) return "🟡";
   return "🟢";
+}
+
+function windowToneDot(rem) {
+  if (rem == null) return "🔵";
+  if (rem <= 15) return "🔴";
+  if (rem <= 35) return "🟡";
+  return "🟢";
+}
+
+/**
+ * Renders a crisp 10-segment Unicode progress bar for QQ mobile chat cards.
+ */
+export function renderProgressBar(remainingPercent, segments = 10) {
+  if (remainingPercent == null || !Number.isFinite(remainingPercent)) {
+    return "░".repeat(segments);
+  }
+  const clamped = Math.max(0, Math.min(100, remainingPercent));
+  const filled = Math.round((clamped / 100) * segments);
+  return "█".repeat(filled) + "░".repeat(segments - filled);
+}
+
+function compactWindowTitle(label) {
+  return String(label || "")
+    .replace(/Gemini\s+Models\s*·\s*/i, "Gemini ")
+    .replace(/Claude\s+and\s+GPT\s+models\s*·\s*/i, "Claude/GPT ")
+    .replace(/Five Hour Limit Remaining/i, "5h 窗口")
+    .replace(/Weekly Limit Remaining/i, "7天周额度")
+    .replace(/7 天周额度 Limit Remaining/i, "7天周额度")
+    .replace(/5 小时窗口/g, "5h 窗口")
+    .replace(/7 天周额度/g, "7天周额度")
+    .replace(/每日配额重置周期\s*\(RPD\)/g, "每日 RPD")
+    .replace(/每日请求配额\s*\(RPD\)/g, "每日 RPD")
+    .replace(/\s*·\s*/g, " ")
+    .trim();
+}
+
+function formatCompactDuration(ms) {
+  if (ms == null || !Number.isFinite(ms)) return "未知";
+  if (ms <= 0) return "即将刷新";
+  const totalMin = Math.max(1, Math.floor(ms / 60000));
+  const days = Math.floor(totalMin / 1440);
+  const hours = Math.floor((totalMin % 1440) / 60);
+  const mins = totalMin % 60;
+  if (days > 0) return `${days}天${hours}小时`;
+  if (hours > 0) return `${hours}小时${mins}分`;
+  return `${mins}分钟`;
 }
 
 /**
@@ -256,17 +308,22 @@ export function formatQqNotificationMessage({
   forQmsg = false,
 }) {
   const headline = events.length === 1 ? events[0].title : `共 ${events.length} 条额度动态`;
-  const lines = [`📊 Agent 额度通知 · ${headline}`, "────────────────"];
+  const syncClock = formatTimeInZone(snapshot.generatedAt || now, timeZone);
 
-  if (events.length > 0) {
-    lines.push("⚡ 触发事件：");
-    for (const ev of events) {
-      lines.push(`• ${ev.detail}`);
+  const lines = [
+    `┏━━ 📊 Agent 额度卡片 ━━┓`,
+    `📌 ${headline} · ${syncClock}`,
+  ];
+
+  // Show alert bullets when triggered by threshold / refresh / auth events
+  const alertEvents = events.filter((e) => !["digest", "test"].includes(e.type));
+  if (alertEvents.length > 0) {
+    lines.push("──────────────────");
+    for (const ev of alertEvents) {
+      lines.push(`⚡ ${ev.detail}`);
     }
-    lines.push("");
   }
 
-  lines.push("📋 当前各 Agent 剩余与刷新距离：");
   const nowMs = now.getTime();
 
   for (const p of snapshot.providers || []) {
@@ -277,42 +334,44 @@ export function formatQqNotificationMessage({
     }, null);
 
     const badge = statusEmoji(p.status, lowest);
-    const planText = p.plan ? ` (${p.plan})` : "";
-    lines.push(`${badge} ${p.name}${planText}`);
+    const shortPlan = p.plan ? ` [${p.plan.replace(/^Google AI /i, "").replace(/^AI Studio /i, "")}]` : "";
+    lines.push("");
+    lines.push(`${badge} ${p.name}${shortPlan}`);
 
     if (p.status !== "ok" && p.status !== "stale") {
-      lines.push(`   状态异常：${p.message || p.status}`);
+      lines.push(`  ⚠ ${p.message || p.status}`);
       continue;
     }
 
     for (const w of p.windows || []) {
       if (w.disabled) continue;
-      const pctText =
-        w.remainingPercent != null
-          ? `剩余 ${w.remainingPercent}%`
-          : w.limitCount != null
-            ? `上限 ${w.limitCount}${w.unit ? ` ${w.unit}` : ""}`
-            : "监测中";
+      const title = compactWindowTitle(w.label);
+      const resetDate = parseIsoDate(w.resetsAt);
+      const resetInfo = resetDate
+        ? `⏱ ${formatCompactDuration(resetDate.getTime() - nowMs)}后 (${formatTimeInZone(resetDate, timeZone)})`
+        : "";
 
-      const countSuffix =
-        w.usedCount != null && w.limitCount != null ? ` (${w.usedCount}/${w.limitCount})` : "";
-
-      let resetPart = "";
-      if (w.resetsAt) {
-        const rd = parseIsoDate(w.resetsAt);
-        if (rd) {
-          const diff = rd.getTime() - nowMs;
-          resetPart = ` · 距刷新 ${formatDurationZh(diff)} (${formatTimeInZone(rd, timeZone)})`;
-        }
+      if (w.remainingPercent != null) {
+        const bar = renderProgressBar(w.remainingPercent, 10);
+        const dot = windowToneDot(w.remainingPercent);
+        const countPart = w.usedCount != null && w.limitCount != null ? ` (${w.usedCount}/${w.limitCount})` : "";
+        lines.push(`  ${title}`);
+        lines.push(`  ${dot} ${bar} ${w.remainingPercent}%${countPart}`);
+      } else {
+        const limitPart = w.limitCount != null ? `上限 ${w.limitCount}${w.unit ? ` ${w.unit}` : ""}` : "已连接";
+        lines.push(`  ${title} · ${limitPart}`);
       }
-      lines.push(`   • ${w.label}：${pctText}${countSuffix}${resetPart}`);
+
+      if (resetInfo) {
+        lines.push(`  ${resetInfo}`);
+      }
     }
   }
 
   lines.push("");
-  lines.push(`🕒 同步时间：${formatTimeInZone(snapshot.generatedAt || now, timeZone)} (${timeZone})`);
+  lines.push(`┗━━ 15分钟自动同步 ━━┛`);
   if (dashboardUrl && !forQmsg) {
-    lines.push(`🔗 查看面板：${dashboardUrl}`);
+    lines.push(`🔗 ${dashboardUrl}`);
   }
 
   const rawText = lines.join("\n");

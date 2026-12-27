@@ -258,6 +258,7 @@ async function loadDashboardData({ passphrase = null, silent = false } = {}) {
 
     renderAll();
     startLiveTick();
+    startAutoRefreshPoll();
     if (!silent) showToast("已更新最新额度快照");
     return true;
   } catch (err) {
@@ -564,6 +565,25 @@ function startLiveTick() {
   state.timerId = setInterval(tickLiveCountdowns, 1000);
 }
 
+let autoRefreshTimer = null;
+async function checkForNewCloudSnapshot() {
+  if (document.hidden || !state.snapshot) return;
+  try {
+    const latestMeta = await fetchJsonNoCache("./data/meta.json");
+    if (latestMeta?.generatedAt && latestMeta.generatedAt !== state.meta?.generatedAt) {
+      await loadDashboardData({ silent: true });
+      showToast("已自动同步最新云端额度");
+    }
+  } catch {
+    // Ignore transient network errors during background check
+  }
+}
+
+function startAutoRefreshPoll() {
+  if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+  autoRefreshTimer = setInterval(checkForNewCloudSnapshot, 2 * 60 * 1000);
+}
+
 function renderNotificationsLog() {
   const el = $("drawer-qq-log");
   const n = state.snapshot?.notifications;
@@ -841,6 +861,12 @@ function init() {
     state.history = null;
     showUnlockView();
     showToast("已锁定面板");
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      checkForNewCloudSnapshot();
+    }
   });
 
   registerServiceWorker();

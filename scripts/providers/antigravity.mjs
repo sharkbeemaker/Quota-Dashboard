@@ -32,7 +32,13 @@ function decodeJsonOrBase64(raw) {
 
 function inferWindowSeconds(windowHint, displayName, bucketId) {
   const combined = `${windowHint || ""} ${displayName || ""} ${bucketId || ""}`.toLowerCase();
-  if (combined.includes("5h") || combined.includes("5-hour") || combined.includes("five_hour") || combined.includes("5 hour")) {
+  if (
+    combined.includes("5h") ||
+    combined.includes("5-hour") ||
+    combined.includes("five_hour") ||
+    combined.includes("five hour") ||
+    combined.includes("5 hour")
+  ) {
     return 18000;
   }
   if (combined.includes("week") || combined.includes("7d") || combined.includes("7-day")) {
@@ -47,16 +53,28 @@ function inferWindowSeconds(windowHint, displayName, bucketId) {
   return null;
 }
 
-function formatBucketLabel(groupName, bucketName, windowHint) {
+function normalizeGroupName(groupName) {
   const g = (groupName || "").trim();
+  if (/^gemini\s+models?$/i.test(g)) return "Gemini";
+  if (/^claude\s+and\s+gpt\s+models?$/i.test(g)) return "Claude / GPT";
+  return g;
+}
+
+function formatBucketLabel(groupName, bucketName, windowHint) {
+  const g = normalizeGroupName(groupName);
   const b = (bucketName || "").trim();
   const w = (windowHint || "").trim();
 
-  // Map common window hints to clear Chinese descriptions
-  const normalizedB = b
-    .replace(/\b5[- ]?hour(?:s)?\b/i, "5 小时窗口")
-    .replace(/\bweekly\b/i, "7 天周额度")
-    .replace(/\bdaily\b/i, "每日额度");
+  // Map common English CLI bucket titles to concise Chinese
+  let normalizedB = b
+    .replace(/\bfive[- ]?hour(?:s)?(?:\s+limit)?(?:\s+remaining)?\b/i, "5 小时窗口")
+    .replace(/\b5[- ]?hour(?:s)?(?:\s+limit)?(?:\s+remaining)?\b/i, "5 小时窗口")
+    .replace(/\bweekly(?:\s+limit)?(?:\s+remaining)?\b/i, "7 天周额度")
+    .replace(/\bdaily(?:\s+limit)?(?:\s+remaining)?\b/i, "每日额度")
+    .replace(/\blimit\s+remaining\b/gi, "")
+    .replace(/\bremaining\b/gi, "")
+    .replace(/\s+/g, " ")
+    .trim();
 
   if (g && normalizedB && !normalizedB.toLowerCase().includes(g.toLowerCase())) {
     return `${g} · ${normalizedB}`;
@@ -99,8 +117,10 @@ export function parseAntigravityUsagePayload(raw) {
   for (let gi = 0; gi < groups.length; gi++) {
     const group = groups[gi];
     if (!group || typeof group !== "object") continue;
-    const groupName = (group.displayName || group.display_name || group.name || `模型组 ${gi + 1}`).trim();
+    const rawGroupName = (group.displayName || group.display_name || group.name || `模型组 ${gi + 1}`).trim();
+    const groupName = normalizeGroupName(rawGroupName);
     const buckets = Array.isArray(group.buckets) ? group.buckets : [];
+    const groupWindows = [];
 
     for (let bi = 0; bi < buckets.length; bi++) {
       const b = buckets[bi];
@@ -133,10 +153,10 @@ export function parseAntigravityUsagePayload(raw) {
       const rawReset = b.resetTime ?? b.reset_time ?? b.resetsAt ?? b.resets_at ?? null;
       const resetsAt = toIsoOrNull(rawReset);
 
-      windows.push(
+      groupWindows.push(
         createQuotaWindow({
           id: `agy-${bucketId.toLowerCase().replace(/[^a-z0-9_-]+/g, "-")}`,
-          label: formatBucketLabel(groupName, bucketName, windowHint),
+          label: formatBucketLabel(rawGroupName, bucketName, windowHint),
           group: groupName,
           remainingPercent,
           resetsAt,
@@ -146,6 +166,10 @@ export function parseAntigravityUsagePayload(raw) {
         }),
       );
     }
+
+    // Sort shorter windows (e.g. 5h) before longer windows (e.g. weekly) for consistent layout
+    groupWindows.sort((a, b) => (a.windowSeconds || 9e9) - (b.windowSeconds || 9e9));
+    windows.push(...groupWindows);
   }
 
   if (windows.length === 0) {

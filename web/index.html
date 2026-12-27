@@ -280,17 +280,17 @@
         <div class="drawer-block">
           <h3>远程动作</h3>
           <div class="action-cards">
-            <button id="btn-trigger-collect" class="action-trigger-btn" type="button">
-              <span class="action-trigger-title">立即采集最新额度</span>
-              <span class="action-trigger-desc">触发 poll-quota.yml 刷新网页数据，有阈值事件时推送 QQ</span>
-            </button>
             <button id="btn-trigger-qq-digest" class="action-trigger-btn" type="button">
-              <span class="action-trigger-title">推送当前额度汇总到 QQ</span>
-              <span class="action-trigger-desc">立即通过已配置的 OneBot / Qmsg 发送全量剩余与刷新距离</span>
+              <span class="action-trigger-title">立即查询并推送 QQ 进度卡片</span>
+              <span class="action-trigger-desc">触发云端采集最新额度、刷新网页，并立刻发一条进度条卡片到 QQ</span>
+            </button>
+            <button id="btn-trigger-collect" class="action-trigger-btn" type="button">
+              <span class="action-trigger-title">仅云端采集刷新网页（静默）</span>
+              <span class="action-trigger-desc">更新网页数据，不额外发送 QQ 消息（每天 17:00 仍会自动定时推送）</span>
             </button>
             <button id="btn-trigger-qq-test" class="action-trigger-btn" type="button">
-              <span class="action-trigger-title">发送 QQ 通道测试消息</span>
-              <span class="action-trigger-desc">验证 OneBot / NapCat 或 Qmsg 酱连通性与消息格式</span>
+              <span class="action-trigger-title">发送 QQ 视觉卡片测试</span>
+              <span class="action-trigger-desc">验证 Qmsg 酱连通性与方块进度条卡片排版</span>
             </button>
           </div>
           <div id="dispatch-feedback" class="feedback-box" hidden></div>
