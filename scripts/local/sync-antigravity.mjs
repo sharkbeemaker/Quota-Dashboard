@@ -28,16 +28,19 @@ const execFileAsync = promisify(execFile);
 export const CONFIG_DIR = path.join(os.homedir(), ".quota-pulse");
 export const CONFIG_FILE = path.join(CONFIG_DIR, "config.json");
 export const CACHE_FILE = path.join(CONFIG_DIR, "antigravity-last.json");
+export const PID_FILE = path.join(CONFIG_DIR, "watcher.pid");
+export const LOG_FILE = path.join(CONFIG_DIR, "sync.log");
 const HEARTBEAT_MS = 6 * 3600 * 1000; // Re-sync at least every 6h even if unchanged
 
 function parseArgs(argv) {
-  const args = { force: false, repo: "", pat: "", agyPath: "" };
+  const args = { force: false, repo: "", pat: "", agyPath: "", watchMinutes: 0 };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--force" || a === "-f") args.force = true;
     else if (a === "--repo" && argv[i + 1]) args.repo = argv[++i];
     else if (a === "--pat" && argv[i + 1]) args.pat = argv[++i];
     else if (a === "--agy" && argv[i + 1]) args.agyPath = argv[++i];
+    else if (a === "--watch" && argv[i + 1]) args.watchMinutes = Math.max(2, Number(argv[++i]) || 5);
   }
   return args;
 }
@@ -203,6 +206,68 @@ export async function dispatchAntigravitySnapshot({ repo, pat, snapshot, fetchIm
   }
 }
 
+function appendSyncLog(line) {
+  try {
+    fs.mkdirSync(CONFIG_DIR, { recursive: true });
+    const stamped = `[${new Date().toISOString()}] ${line}\n`;
+    fs.appendFileSync(LOG_FILE, stamped, "utf8");
+    // Keep log file compact (~100 lines max)
+    const content = fs.readFileSync(LOG_FILE, "utf8");
+    const lines = content.split("\n");
+    if (lines.length > 120) {
+      fs.writeFileSync(LOG_FILE, lines.slice(-100).join("\n"), "utf8");
+    }
+  } catch {
+    // Ignore log write failure
+  }
+}
+
+async function runSyncOnce({ repo, pat, agyPath, force = false, quiet = false }) {
+  const snapshot = await runAgyUsage(agyPath);
+  const lastCache = readJsonSafe(CACHE_FILE);
+  const decision = shouldDispatchSnapshot(snapshot, lastCache, { force });
+
+  if (!decision.dispatch) {
+    const msg = "[sync-antigravity] Antigravity 额度无变化，跳过本次上报（节省 GitHub Actions 额度）。";
+    if (!quiet) console.log(msg);
+    appendSyncLog("skip unchanged");
+    return { dispatched: false, reason: "unchanged" };
+  }
+
+  await dispatchAntigravitySnapshot({ repo, pat, snapshot });
+
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  fs.writeFileSync(
+    CACHE_FILE,
+    JSON.stringify({ hash: decision.hash, sentAtMs: Date.now(), reason: decision.reason }, null, 2) + "\n",
+    { mode: 0o600 },
+  );
+
+  const okMsg = `[sync-antigravity] 已上报最新 Antigravity 快照至 ${repo} (原因: ${decision.reason})。`;
+  if (!quiet) console.log(okMsg);
+  appendSyncLog(`dispatched (${decision.reason}) -> ${repo}`);
+  return { dispatched: true, reason: decision.reason };
+}
+
+function claimWatcherPid() {
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  try {
+    if (fs.existsSync(PID_FILE)) {
+      const oldPid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
+      if (Number.isInteger(oldPid) && oldPid > 0 && oldPid !== process.pid) {
+        try {
+          process.kill(oldPid);
+        } catch {
+          // Old watcher already stopped
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  fs.writeFileSync(PID_FILE, `${process.pid}\n`, "utf8");
+}
+
 async function main() {
   const args = parseArgs(process.argv);
   const saved = readJsonSafe(CONFIG_FILE) || {};
@@ -216,36 +281,49 @@ async function main() {
     process.exit(1);
   }
 
-  let snapshot;
-  try {
-    snapshot = await runAgyUsage(agyPath);
-  } catch (err) {
-    console.error(`[sync-antigravity] 执行 agy usage --json 失败：${err.message}`);
-    process.exit(1);
-  }
+  if (args.watchMinutes > 0) {
+    claimWatcherPid();
+    const intervalMs = args.watchMinutes * 60 * 1000;
+    appendSyncLog(`watcher started (pid=${process.pid}, interval=${args.watchMinutes}m)`);
 
-  const lastCache = readJsonSafe(CACHE_FILE);
-  const decision = shouldDispatchSnapshot(snapshot, lastCache, { force: args.force });
+    let running = false;
+    const tick = async () => {
+      if (running) return;
+      running = true;
+      try {
+        // Reload config on each tick so PAT updates take effect without restarting watcher
+        const latestCfg = readJsonSafe(CONFIG_FILE) || {};
+        await runSyncOnce({
+          repo: (args.repo || latestCfg.repo || repo).trim(),
+          pat: (args.pat || latestCfg.pat || pat).trim(),
+          agyPath: (args.agyPath || latestCfg.agyPath || agyPath).trim(),
+          force: false,
+          quiet: true,
+        });
+      } catch (err) {
+        appendSyncLog(`error: ${err.message}`);
+      } finally {
+        running = false;
+      }
+    };
 
-  if (!decision.dispatch) {
-    console.log("[sync-antigravity] Antigravity 额度无变化，跳过本次上报（节省 GitHub Actions 额度）。");
+    // Wait one interval before first background tick (installer runs an immediate test sync synchronously)
+    setInterval(tick, intervalMs);
     return;
   }
 
-  await dispatchAntigravitySnapshot({ repo, pat, snapshot });
-
-  fs.mkdirSync(CONFIG_DIR, { recursive: true });
-  fs.writeFileSync(
-    CACHE_FILE,
-    JSON.stringify({ hash: decision.hash, sentAtMs: Date.now(), reason: decision.reason }, null, 2) + "\n",
-    { mode: 0o600 },
-  );
-
-  console.log(`[sync-antigravity] 已上报最新 Antigravity 快照至 ${repo} (原因: ${decision.reason})。`);
+  try {
+    await runSyncOnce({ repo, pat, agyPath, force: args.force, quiet: false });
+  } catch (err) {
+    appendSyncLog(`error: ${err.message}`);
+    console.error(`[sync-antigravity] 同步失败：${err.message}`);
+    process.exit(1);
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   main().catch((err) => {
+    appendSyncLog(`fatal: ${err.message}`);
     console.error("[sync-antigravity] 错误:", err.message);
     process.exit(1);
   });

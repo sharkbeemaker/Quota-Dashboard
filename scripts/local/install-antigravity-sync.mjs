@@ -12,14 +12,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { CONFIG_DIR, CONFIG_FILE, resolveAgyBinary } from "./sync-antigravity.mjs";
+import { CONFIG_DIR, CONFIG_FILE, LOG_FILE, PID_FILE, resolveAgyBinary } from "./sync-antigravity.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SYNC_SCRIPT_SRC = path.join(__dirname, "sync-antigravity.mjs");
 const INSTALLED_SCRIPT = path.join(CONFIG_DIR, "sync-antigravity.mjs");
-const LOG_FILE = path.join(CONFIG_DIR, "sync.log");
 const TASK_NAME = "QuotaPulseAntigravitySync";
 const LAUNCHD_LABEL = "io.github.quotapulse.antigravity-sync";
 const LAUNCHD_PLIST = path.join(os.homedir(), "Library", "LaunchAgents", `${LAUNCHD_LABEL}.plist`);
@@ -28,7 +27,7 @@ function parseArgs(argv) {
   const args = {
     pat: "",
     repo: "sharkbeemaker/Quota-Dashboard",
-    interval: 15,
+    interval: 5,
     agyPath: "",
     uninstall: false,
     skipTest: false,
@@ -38,13 +37,35 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--pat" && argv[i + 1]) args.pat = argv[++i];
     else if (a === "--repo" && argv[i + 1]) args.repo = argv[++i];
-    else if (a === "--interval" && argv[i + 1]) args.interval = Math.max(5, Number(argv[++i]) || 15);
+    else if (a === "--interval" && argv[i + 1]) args.interval = Math.max(2, Number(argv[++i]) || 5);
     else if (a === "--agy" && argv[i + 1]) args.agyPath = argv[++i];
     else if (a === "--uninstall") args.uninstall = true;
     else if (a === "--skip-test") args.skipTest = true;
     else if (a === "--install-agy") args.installAgy = true;
   }
   return args;
+}
+
+function getWindowsStartupShortcutPath() {
+  const appData = process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming");
+  return path.join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", `${TASK_NAME}.lnk`);
+}
+
+function stopExistingWatcher() {
+  try {
+    if (!fs.existsSync(PID_FILE)) return;
+    const pid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
+    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+      try {
+        process.kill(pid);
+      } catch {
+        // already exited
+      }
+    }
+    fs.unlinkSync(PID_FILE);
+  } catch {
+    // ignore cleanup error
+  }
 }
 
 function runOfficialAgyInstaller() {
@@ -62,38 +83,111 @@ function runOfficialAgyInstaller() {
   }
 }
 
+function installWindowsFallbackWatcher(nodeBin, scriptPath, intervalMin) {
+  stopExistingWatcher();
+
+  // Create a Startup folder shortcut (.lnk) via PowerShell (no schtasks / no admin rights / no persistent taskbar window)
+  const shortcutPath = getWindowsStartupShortcutPath();
+  const launcherPs1 = path.join(CONFIG_DIR, "start-watcher.ps1");
+  const psDoubleEsc = (s) => String(s).replace(/[`"$]/g, "`$&");
+  const ps1Body = `Start-Process -WindowStyle Hidden -FilePath "${psDoubleEsc(nodeBin)}" -ArgumentList '"${psDoubleEsc(scriptPath)}" --watch ${intervalMin}'\r\n`;
+  fs.writeFileSync(launcherPs1, ps1Body, "utf8");
+
+  const psEscape = (s) => String(s).replace(/'/g, "''");
+  const psScript = [
+    "$ws = New-Object -ComObject WScript.Shell;",
+    `$sc = $ws.CreateShortcut('${psEscape(shortcutPath)}');`,
+    "$sc.TargetPath = 'powershell.exe';",
+    `$sc.Arguments = '-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "${psEscape(launcherPs1)}"';`,
+    `$sc.WorkingDirectory = '${psEscape(CONFIG_DIR)}';`,
+    "$sc.WindowStyle = 7;",
+    "$sc.Save();",
+  ].join(" ");
+
+  let startupCreated = false;
+  try {
+    execFileSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", psScript], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    startupCreated = true;
+  } catch {
+    // Fallback to a lightweight .cmd file in Startup folder if COM shortcut fails
+    try {
+      const cmdPath = shortcutPath.replace(/\.lnk$/i, ".cmd");
+      const cmdBody = `@echo off\r\nstart "" /min "${nodeBin}" "${scriptPath}" --watch ${intervalMin}\r\n`;
+      fs.writeFileSync(cmdPath, cmdBody, "utf8");
+      startupCreated = true;
+    } catch {
+      startupCreated = false;
+    }
+  }
+
+  // Launch hidden background watcher immediately so syncing starts right now
+  const child = spawn(nodeBin, [scriptPath, "--watch", String(intervalMin)], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+    cwd: CONFIG_DIR,
+  });
+  child.unref();
+
+  console.log(
+    `[install] 已启用免 schtasks 纯 Node 后台静默同步（每 ${intervalMin} 分钟检测，无弹窗，日志：${LOG_FILE}）。`,
+  );
+  if (startupCreated) {
+    console.log(`[install] 已写入 Windows 开机自启快捷方式，重启电脑后也会自动恢复后台同步。`);
+  } else {
+    console.warn(`[install] 提示：写入开机启动项受限，当前会话已在后台运行同步；重启电脑后可再跑一次本脚本。`);
+  }
+}
+
 function installWindows(nodeBin, scriptPath, intervalMin) {
   const vbsPath = path.join(CONFIG_DIR, "run-hidden.vbs");
-  // Hidden WScript wrapper prevents a flashing cmd window every 15 minutes on Windows
   const vbs = `Set sh = CreateObject("WScript.Shell")\r\nsh.Run """${nodeBin.replace(/"/g, '""')}"" ""${scriptPath.replace(/"/g, '""')}""", 0, False\r\n`;
   fs.writeFileSync(vbsPath, vbs, "utf8");
 
-  execFileSync(
-    "schtasks",
-    [
-      "/Create",
-      "/F",
-      "/SC",
-      "MINUTE",
-      "/MO",
-      String(intervalMin),
-      "/TN",
-      TASK_NAME,
-      "/TR",
-      `wscript.exe "${vbsPath}"`,
-    ],
-    { stdio: "inherit" },
-  );
-  console.log(`[install] 已创建 Windows 计划任务 "${TASK_NAME}"（每 ${intervalMin} 分钟静默后台同步，无黑框弹窗）。`);
+  try {
+    execFileSync(
+      "schtasks",
+      [
+        "/Create",
+        "/F",
+        "/SC",
+        "MINUTE",
+        "/MO",
+        String(intervalMin),
+        "/TN",
+        TASK_NAME,
+        "/TR",
+        `wscript.exe "${vbsPath}"`,
+      ],
+      { stdio: "inherit" },
+    );
+    stopExistingWatcher();
+    console.log(`[install] 已创建 Windows 计划任务 "${TASK_NAME}"（每 ${intervalMin} 分钟静默后台同步，无黑框弹窗）。`);
+  } catch (err) {
+    console.warn(`[install] Windows 计划任务 (schtasks) 被系统权限/安全软件拦截（${err.code || err.message}），自动切换为后台静默守护模式…`);
+    installWindowsFallbackWatcher(nodeBin, scriptPath, intervalMin);
+  }
 }
 
 function uninstallWindows() {
   try {
-    execFileSync("schtasks", ["/Delete", "/F", "/TN", TASK_NAME], { stdio: "inherit" });
+    execFileSync("schtasks", ["/Delete", "/F", "/TN", TASK_NAME], { stdio: "ignore" });
   } catch {
-    // ignore if absent
+    // ignore if absent or blocked
   }
-  console.log(`[uninstall] 已移除 Windows 计划任务 "${TASK_NAME}"。`);
+  stopExistingWatcher();
+  const shortcutPath = getWindowsStartupShortcutPath();
+  for (const p of [shortcutPath, shortcutPath.replace(/\.lnk$/i, ".cmd")]) {
+    try {
+      if (fs.existsSync(p)) fs.unlinkSync(p);
+    } catch {
+      // ignore
+    }
+  }
+  console.log(`[uninstall] 已停止后台同步并移除 Windows 自启项 "${TASK_NAME}"。`);
 }
 
 function installMacOS(nodeBin, scriptPath, intervalMin) {
