@@ -1,0 +1,16 @@
+{
+  "sentAlerts": {
+    "refreshed:codex:codex-primary:2026-12-28T15:10": 1798452742106,
+    "refreshed:antigravity:agy-gemini-5h:2026-12-28T17:39": 1798461595469,
+    "refreshed:codex:codex-primary:2026-12-28T20:15": 1798470918342,
+    "refreshed:codex:codex-secondary:2027-01-05T03:31": 1798515115802,
+    "refreshed:antigravity:agy-gemini-5h:2026-12-29T15:08": 1798546490526,
+    "refreshed:antigravity:agy-gemini-weekly:2026-12-30T05:01": 1798546490526,
+    "refreshed:antigravity:agy-gemini-5h:2026-12-29T20:08": 1798557064248
+  },
+  "authAlerts": {
+    "gemini-web": 1798894783903,
+    "codex": 1798894783903
+  },
+  "lastDigestKey": "2027-01-02-17"
+}

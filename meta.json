@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "encrypted": true,
+  "demo": false,
+  "hasCardImage": true,
+  "generatedAt": "2027-01-02T15:44:42.123Z",
+  "configuredCount": 4,
+  "push": {
+    "vapidPublicKey": "BHn9mpp5kAk0yBK49R3CkqQ7wG4lQjb58tTzhyYAsO_Yjc2COrR9YnOBTkN0ZG4h4Si60rEHxsZUelUrQJa6mlg",
+    "enabled": true,
+    "digestHours": [
+      17
+    ],
+    "timeZone": "Asia/Shanghai",
+    "thresholdAlerts": true,
+    "webPushCount": 1,
+    "webPushDevices": [
+      "Android Firefox"
+    ],
+    "hasBark": false,
+    "hasNtfy": false,
+    "channels": [
+      "浏览器直推 (1台)"
+    ],
+    "updatedAt": "2026-12-27T15:23:08.685Z"
+  }
+}
